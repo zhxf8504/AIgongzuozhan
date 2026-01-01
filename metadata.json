@@ -1,0 +1,8 @@
+{
+  "name": "炫彩智星AI短剧工作站",
+  "description": "专业级AI驱动短剧内容生成平台，采用节点式可视化卡片工作流架构，解决人物和场景一致性痛点。",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
