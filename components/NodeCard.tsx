@@ -206,14 +206,16 @@ const NodeCard: React.FC<NodeCardProps> = ({
   const nodeRef = useRef<HTMLDivElement>(null);
   const paramsRef = useRef<HTMLDivElement>(null);
 
-  // ========== 使用 ref 保存回调函数，防止监听器泄漏 ==========
+  // ========== 使用 ref 保存回调函数和 scale，防止监听器泄漏 ==========
   const onUpdatePositionRef = useRef(onUpdatePosition);
   const onUpdateSizeRef = useRef(onUpdateSize);
+  const scaleRef = useRef(scale);
 
-  // 每次渲染更新 ref，确保闭包内使用的是最新回调
+  // 每次渲染更新 ref，确保闭包内使用的是最新值
   useEffect(() => {
     onUpdatePositionRef.current = onUpdatePosition;
     onUpdateSizeRef.current = onUpdateSize;
+    scaleRef.current = scale;
   });
 
   // 悬停式参数编辑状态 - 改为手动控制
@@ -535,8 +537,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
     const handleMouseMove = (e: MouseEvent) => {
       if (isDragging && !rafId) {
         rafId = requestAnimationFrame(() => {
-          const dx = (e.clientX - startMousePos.x) / scale;
-          const dy = (e.clientY - startMousePos.y) / scale;
+          const dx = (e.clientX - startMousePos.x) / scaleRef.current;
+          const dy = (e.clientY - startMousePos.y) / scaleRef.current;
           onUpdatePositionRef.current(startNodePos.x + dx, startNodePos.y + dy);
           rafId = null;
         });
@@ -562,7 +564,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [isDragging, startMousePos, startNodePos, scale]);
+  }, [isDragging, startMousePos, startNodePos]); // ← 移除 scale 依赖
 
   // 缩放逻辑
   useEffect(() => {
@@ -571,8 +573,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
     const handleMouseMove = (e: MouseEvent) => {
       if (isResizing && !rafId) {
         rafId = requestAnimationFrame(() => {
-          const dx = (e.clientX - startMousePos.x) / scale;
-          const dy = (e.clientY - startMousePos.y) / scale;
+          const dx = (e.clientX - startMousePos.x) / scaleRef.current;
+          const dy = (e.clientY - startMousePos.y) / scaleRef.current;
           const newWidth = Math.max(200, startSize.width + dx); // 最小宽度200px
           const newHeight = Math.max(150, startSize.height + dy); // 最小高度150px
           setNodeSize({ width: newWidth, height: newHeight });
@@ -605,7 +607,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [isResizing, startMousePos, startSize, scale, nodeSize]);
+  }, [isResizing, startMousePos, startSize, nodeSize]); // ← 移除 scale 依赖
 
   // 点击三角按钮切换参数区显示
   const handleToggleParams = (e: React.MouseEvent) => {
@@ -3112,20 +3114,68 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
 export default React.memo(NodeCard, (prevProps, nextProps) => {
   // 自定义比较函数：只有这些属性改变时才重新渲染
-  // 忽略回调函数的引用变化，防止父组件重渲染导致所有子组件重渲染
-  return (
-    prevProps.node.id === nextProps.node.id &&
-    prevProps.node.position.x === nextProps.node.position.x &&
-    prevProps.node.position.y === nextProps.node.position.y &&
-    prevProps.node.size?.width === nextProps.node.size?.width &&
-    prevProps.node.size?.height === nextProps.node.size?.height &&
-    prevProps.node.content === nextProps.node.content &&
-    prevProps.node.status === nextProps.node.status &&
-    prevProps.node.locked === nextProps.node.locked &&
-    prevProps.isSelected === nextProps.isSelected &&
-    prevProps.scale === nextProps.scale &&
-    prevProps.allNodes.length === nextProps.allNodes.length &&
-    prevProps.templates.length === nextProps.templates.length &&
-    prevProps.materialPanels === nextProps.materialPanels
-  );
+  // 忽略回调函数的引用变化和 scale 变化（scale 用 ref 保存）
+
+  // 如果节点 ID 不同，肯定要重渲染
+  if (prevProps.node.id !== nextProps.node.id) return false;
+
+  // 位置改变 → 重渲染
+  if (prevProps.node.position.x !== nextProps.node.position.x ||
+      prevProps.node.position.y !== nextProps.node.position.y) {
+    return false;
+  }
+
+  // 尺寸改变 → 重渲染
+  if (prevProps.node.size?.width !== nextProps.node.size?.width ||
+      prevProps.node.size?.height !== nextProps.node.size?.height) {
+    return false;
+  }
+
+  // 状态改变 → 重渲染
+  if (prevProps.node.status !== nextProps.node.status ||
+      prevProps.node.locked !== nextProps.node.locked) {
+    return false;
+  }
+
+  // 选中状态改变 → 重渲染
+  if (prevProps.isSelected !== nextProps.isSelected) {
+    return false;
+  }
+
+  // **关键**：深度比较 content 的关键字段，而不是引用
+  // 图片变化 → 重渲染
+  if (prevProps.node.content?.image !== nextProps.node.content?.image) {
+    return false;
+  }
+
+  // 提示词变化 → 重渲染
+  if (prevProps.node.content?.prompt !== nextProps.node.content?.prompt) {
+    return false;
+  }
+
+  // 视频变化 → 重渲染
+  if (prevProps.node.content?.videos?.length !== nextProps.node.content?.videos?.length) {
+    return false;
+  }
+
+  // 输入节点数量变化 → 重渲染（影响预览图）
+  if (prevProps.allNodes.length !== nextProps.allNodes.length) {
+    return false;
+  }
+
+  // 模板数量变化 → 重渲染
+  if (prevProps.templates.length !== nextProps.templates.length) {
+    return false;
+  }
+
+  // 素材弹窗变化 → 重渲染
+  if (prevProps.materialPanels !== nextProps.materialPanels) {
+    return false;
+  }
+
+  // **忽略 scale 变化**（现在用 ref 保存了）
+  // **忽略所有回调函数的引用变化**
+
+  // 所有关键属性都相同 → 跳过重渲染
+  return true;
 });
