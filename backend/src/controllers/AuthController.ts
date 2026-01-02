@@ -90,6 +90,9 @@ export class AuthController {
       }
 
       // 检查账号状态
+      if (user.status === 'reviewing') {
+        return res.status(403).json({ error: 'Your account is under review. Please wait for admin approval.' });
+      }
       if (user.status === 'disabled') {
         return res.status(403).json({ error: 'Account has been disabled' });
       }

@@ -681,3 +681,30 @@ export const SHOT_SIZE_EN_MAP: Record<string, string> = {
   '微距镜头': 'Macro shot',
 };
 
+// 视频镜头运动选项
+export const CAMERA_MOVEMENTS = [
+  { value: '静态', label: '静态', en: 'Static Shot, Locked Off Camera', desc: '无运动。相机被固定在三脚架上' },
+  { value: '向左摇摄', label: '向左摇摄', en: 'Pan Left, Horizontal Move', desc: '相机在固定轴线上进行水平旋转（就像转动你的头）' },
+  { value: '向右摇摄', label: '向右摇摄', en: 'Pan Right, Horizontal Move', desc: '相机在固定轴线上进行水平旋转（就像转动你的头）' },
+  { value: '向上俯仰', label: '向上俯仰', en: 'Tilt Up, Vertical Move', desc: '相机在固定轴线上进行垂直旋转（就像点头）' },
+  { value: '向下俯仰', label: '向下俯仰', en: 'Tilt Down, Vertical Move', desc: '相机在固定轴线上进行垂直旋转（就像点头）' },
+  { value: '推近/放大', label: '推近/放大', en: 'Zoom In, Lens Zoom', desc: '通过改变镜头焦距来拉近画面' },
+  { value: '拉远/缩小', label: '拉远/缩小', en: 'Zoom Out, Wide Reveal', desc: '镜头变广以展示更多环境信息' },
+  { value: '升降镜头', label: '升降镜头', en: 'Pedestal Up, Pedestal Down', desc: '整个相机实体向上或向下移动（电梯式运动）' },
+  { value: '推轨进入', label: '推轨进入', en: 'Dolly In, Moving Forward', desc: '相机实体向前移动，靠近主体' },
+  { value: '推轨退出', label: '推轨退出', en: 'Dolly Out, Moving Backward', desc: '相机实体向后移动' },
+  { value: '横移左', label: '横移左', en: 'Truck Left, Track Right, Parallel Motion', desc: '相机实体进行横向移动（与主体平行）' },
+  { value: '横移右', label: '横移右', en: 'Truck Right, Parallel Motion', desc: '相机实体进行横向移动（与主体平行）' },
+  { value: '环绕/弧形运动', label: '环绕/弧形运动', en: 'Orbit Shot, Arc Motion, 360 Degree Rotation', desc: '相机围绕主体旋转（360度或部分角度）' },
+  { value: '摇臂/吊臂/升降臂', label: '摇臂/吊臂/升降臂', en: 'Crane Shot, Jib Move', desc: '相机通过高位机械臂在场景上方进行扫过运动' },
+  { value: '推拉变焦（"眩晕"效果）', label: '推拉变焦（"眩晕"效果）', en: 'Dolly Zoom, Vertigo Effect', desc: '相机在向后移动的同时进行放大（或反之）' },
+  { value: '急速变焦', label: '急速变焦', en: 'Crash Zoom, Sudden Zoom', desc: '极其快速、突然的放大' },
+  { value: '第一人称无人机', label: '第一人称无人机', en: 'FPV Drone, High Energy Flight', desc: '快速飞行运动，伴随倾斜、俯冲，并在空间中穿梭' },
+  { value: '子弹时间', label: '子弹时间', en: 'Bullet Time, Time Freeze', desc: '时间冻结（或减慢），同时相机围绕主体移动（《黑客帝国》风格）' },
+  { value: '手持镜头', label: '手持镜头', en: 'Handheld Camera, Shake Effect', desc: '添加人为"抖动"，以模拟人工操作' },
+  { value: '翻滚/横滚', label: '翻滚/横滚', en: 'Roll, Horizon Rotation', desc: '相机旋转其地平线（让世界上下颠倒）' },
+  { value: '拉焦/焦点切换', label: '拉焦/焦点切换', en: 'Rack Focus, Shift Focus', desc: '在相机不移动的情况下，焦点从前景物体切换到背景物体（或反之）' },
+  { value: '拉远揭示', label: '拉远揭示', en: 'Pull Back Reveal, Context Reveal', desc: '从一个细节近景开始，然后拉远，展示一个出人意料的环境' },
+  { value: '穿越镜头', label: '穿越镜头', en: 'Fly Through, Seamless Transition', desc: '相机穿过窗户、钥匙孔或物体，进入一个新的空间' },
+];
+

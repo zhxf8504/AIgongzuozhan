@@ -78,6 +78,18 @@ export class PointsController {
         return res.status(401).json({ error: 'Authentication required' });
       }
 
+      // 添加调试日志
+      console.log('🔍 Consume points - userId:', req.user.userId, 'type:', typeof req.user.userId);
+
+      // 验证 userId 有效性
+      if (!req.user.userId || req.user.userId <= 0) {
+        console.log('❌ Invalid userId detected:', req.user.userId);
+        return res.status(401).json({
+          error: 'Invalid user session. Please log out and log in again.',
+          code: 'INVALID_USER_ID'
+        });
+      }
+
       const { amount, description, relatedId } = req.body;
 
       if (!amount || amount <= 0) {

@@ -1,4 +1,4 @@
-import jwt from 'jsonwebtoken';
+import jwt, { SignOptions } from 'jsonwebtoken';
 import { config } from '../config';
 
 export interface JwtPayload {
@@ -11,7 +11,7 @@ export class JwtUtil {
   static sign(payload: JwtPayload): string {
     return jwt.sign(payload, config.jwt.secret, {
       expiresIn: config.jwt.expiresIn,
-    });
+    } as SignOptions);
   }
 
   static verify(token: string): JwtPayload {

@@ -63,4 +63,9 @@ export class UserModel {
     const result = await pool.query(query, params);
     return parseInt(result.rows[0].count);
   }
+
+  static async delete(id: number): Promise<boolean> {
+    const result = await pool.query('DELETE FROM users WHERE id = $1 RETURNING id', [id]);
+    return result.rowCount !== null && result.rowCount > 0;
+  }
 }

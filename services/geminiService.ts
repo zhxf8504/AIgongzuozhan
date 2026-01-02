@@ -1,6 +1,6 @@
 
 import { GoogleGenAI, Type, GenerateContentResponse } from "@google/genai";
-import { SYSTEM_PROMPT } from "../constants";
+import { SYSTEM_PROMPT, CAMERA_MOVEMENTS } from "../constants";
 import { aiRouter } from "./aiEngineRouter";
 import { ModelName, resolveProviderRuntimeConfig } from "./apiConfig";
 import { fetchPost } from "./apiClient";
@@ -447,7 +447,8 @@ export const upscaleImage = async (
 
 export const generateVideoPrompt = async (
   upstreamImageDescription: string,
-  userNote: string = ""
+  userNote: string = "",
+  cameraMovement: string = "静态"  // 新增参数：镜头选择
 ) => {
   // ========== 保护【】内的内容不翻译不删减 ==========
   const protectedContents: string[] = [];
@@ -471,10 +472,51 @@ export const generateVideoPrompt = async (
   }
   // =============================================
 
+  // ========== 生成镜头提示词（如果用户选了镜头）==========
+  let cameraMovementPrompt = "";
+  if (cameraMovement && cameraMovement !== "静态") {
+    const movementData = CAMERA_MOVEMENTS.find(m => m.value === cameraMovement);
+    if (movementData) {
+      console.log(`🎥 用户选择了镜头：${cameraMovement}`);
+
+      const movementInstruction = `根据以下镜头类型，生成简洁的英文镜头运动描述（不超过100字符）：
+
+镜头类型：${movementData.label}
+英文名称：${movementData.en}
+描述：${movementData.desc}
+
+要求：
+1. 输出简洁的英文镜头运动描述
+2. 长度不超过100字符
+3. 描述镜头的运动方式和效果
+4. 直接输出文本，无需JSON
+
+输出格式：纯英文描述`;
+
+      try {
+        cameraMovementPrompt = await generateTextWithVolcano(movementInstruction);
+        if (cameraMovementPrompt) {
+          cameraMovementPrompt = cameraMovementPrompt.trim();
+          // 限制长度
+          if (cameraMovementPrompt.length > 100) {
+            cameraMovementPrompt = cameraMovementPrompt.substring(0, 100);
+          }
+          console.log(`✅ 镜头提示词生成成功：${cameraMovementPrompt}`);
+        }
+      } catch (error) {
+        console.error('❌ 镜头提示词生成失败，使用英文名称:', error);
+        cameraMovementPrompt = movementData.en;
+      }
+    }
+  }
+  // =============================================
+
   const promptInstruction = `根据以下信息,生成用于AI视频生成的完整提示词:
 
 上游图片描述:
 ${upstreamImageDescription}
+
+镜头运动要求:${cameraMovementPrompt || "无特殊要求"}
 
 用户补充说明:${processedUserNote || "无"}
 
@@ -483,6 +525,7 @@ ${upstreamImageDescription}
 2. 保持图片原有的角色外观、服装、发型、面部特征
 3. 保持场景的色彩方案、光照氛围
 4. 添加合理的动态效果(人物动作、镜头运动、环境变化)
+5. 如果有镜头运动要求，必须在提示词中体现该镜头运动方式
 
 要求:
 1. 输出英文提示词
@@ -494,7 +537,7 @@ ${upstreamImageDescription}
 4. 提示词结构:
    - 风格声明（必须在开头）
    - 主体动作描述(角色做什么动作)
-   - 镜头运动(推/拉/摇/移/固定)
+   - 镜头运动(如果有镜头运动要求，必须包含该运动方式)
    - 环境变化(光影变化、背景动态)
    - 情绪表达
 5. 提示词长度控制在50-100词
@@ -542,6 +585,66 @@ ${upstreamImageDescription}
     // ================================
 
     if (aiGeneratedPrompt && aiGeneratedPrompt.trim().length > 0) {
+      // ========== 检查提示词长度，超过3500字符则优化 ==========
+      if (aiGeneratedPrompt.length > 3500) {
+        console.warn(`⚠️  提示词过长 (${aiGeneratedPrompt.length} 字符)，需要优化...`);
+
+        // 提取【】内的内容（用户输入部分，不优化）
+        const userProtectedParts: string[] = [];
+        let promptWithoutProtected = aiGeneratedPrompt;
+
+        const bracketRegex = /【([^】]+)】/g;
+        let match;
+        let idx = 0;
+        while ((match = bracketRegex.exec(aiGeneratedPrompt)) !== null) {
+          const fullMatch = match[0];
+          const tempPlaceholder = `___USER_PROTECTED_${idx}___`;
+          userProtectedParts.push(fullMatch);
+          promptWithoutProtected = promptWithoutProtected.replace(fullMatch, tempPlaceholder);
+          idx++;
+        }
+
+        console.log(`🔒 保护用户输入的 ${userProtectedParts.length} 个【】部分不被优化`);
+        console.log(`📏 除去【】部分的提示词长度: ${promptWithoutProtected.length} 字符`);
+
+        // 优化【】以外的部分
+        const optimizeInstruction = `请将以下AI视频生成提示词优化到3500字符以内，但保留所有 ___USER_PROTECTED_X___ 占位符：
+
+提示词:
+${promptWithoutProtected}
+
+要求:
+1. **必须保留所有 ___USER_PROTECTED_X___ 占位符，不要删除或修改**
+2. 优化【】以外的系统生成部分，使总长度不超过3500字符
+3. 保留核心信息：风格声明、主体动作、镜头运动、环境变化
+4. 删减冗余描述词和重复内容
+5. 保持提示词的逻辑性和可读性
+6. 输出优化后的完整提示词
+
+输出格式: 纯文本提示词`;
+
+        try {
+          let optimizedPrompt = await generateTextWithVolcano(optimizeInstruction);
+
+          if (optimizedPrompt && optimizedPrompt.trim().length > 0) {
+            // 还原用户输入的【】部分
+            userProtectedParts.forEach((userContent, i) => {
+              const tempPlaceholder = `___USER_PROTECTED_${i}___`;
+              optimizedPrompt = optimizedPrompt.replace(tempPlaceholder, userContent);
+            });
+
+            console.log(`✅ 提示词已优化：${aiGeneratedPrompt.length} → ${optimizedPrompt.length} 字符`);
+            aiGeneratedPrompt = optimizedPrompt;
+          } else {
+            console.warn('⚠️  优化失败，使用原提示词（可能超长）');
+          }
+        } catch (error) {
+          console.error('❌ 提示词优化失败:', error);
+          console.warn('⚠️  使用原提示词（可能超长）');
+        }
+      }
+      // =====================================================
+
       console.log('✅ [视频] AI生成提示词成功, 长度:', aiGeneratedPrompt.length);
       console.log('========================================\n');
       return aiGeneratedPrompt;
@@ -619,14 +722,15 @@ export const uploadImage = async (
     const xhr = new XMLHttpRequest();
 
     return new Promise((resolve, reject) => {
-      xhr.upload.addEventListener('progress', (e) => {
+      const handleProgress = (e: ProgressEvent) => {
         if (e.lengthComputable && onProgress) {
           const progress = Math.round((e.loaded / e.total) * 100);
           onProgress(progress);
         }
-      });
+      };
 
-      xhr.addEventListener('load', () => {
+      const handleLoad = () => {
+        cleanup();
         if (xhr.status === 200) {
           try {
             const response = JSON.parse(xhr.responseText);
@@ -642,15 +746,29 @@ export const uploadImage = async (
         } else {
           reject(new Error(`上传失败: ${xhr.status}`));
         }
-      });
+      };
 
-      xhr.addEventListener('error', () => {
+      const handleError = () => {
+        cleanup();
         reject(new Error('网络错误，请检查服务器连接'));
-      });
+      };
 
-      xhr.addEventListener('timeout', () => {
+      const handleTimeout = () => {
+        cleanup();
         reject(new Error('上传超时'));
-      });
+      };
+
+      const cleanup = () => {
+        xhr.upload.removeEventListener('progress', handleProgress);
+        xhr.removeEventListener('load', handleLoad);
+        xhr.removeEventListener('error', handleError);
+        xhr.removeEventListener('timeout', handleTimeout);
+      };
+
+      xhr.upload.addEventListener('progress', handleProgress);
+      xhr.addEventListener('load', handleLoad);
+      xhr.addEventListener('error', handleError);
+      xhr.addEventListener('timeout', handleTimeout);
 
       xhr.open('POST', uploadUrl);
       xhr.timeout = 60000; // 60秒超时

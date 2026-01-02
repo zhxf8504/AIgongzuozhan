@@ -67,15 +67,16 @@ export class VolcanoEngine implements AIEngineInterface {
   }
 
   /**
-   * 生成视频
+   * 生成视频 - 异步模式
    * 支持三种模式：
    * 1. 文生视频（无图片）
    * 2. 图生视频（首帧）
    * 3. 首尾帧生成视频（首帧 + 尾帧）
    *
-   * 火山AI API格式（通过后端代理）：
-   * - 端点：http://localhost:3002/api/proxy/volcano/video
-   * - 请求体：{model, content: [{type, text/image_url, role}], generate_audio}
+   * 火山AI API格式（通过后端代理 - 异步任务）：
+   * - 端点：/api/proxy/volcano/video
+   * - 返回：taskId
+   * - 轮询：GET /api/proxy/task/:taskId
    */
   async generateVideo(params: VideoGenerationParams, model: string): Promise<string | null> {
     try {
@@ -132,42 +133,114 @@ export class VolcanoEngine implements AIEngineInterface {
 
       console.log('🔍 [Volcano] 请求体:', JSON.stringify(requestBody, null, 2));
 
-      // 通过后端代理调用火山引擎 API（解决 CORS 问题）
-      // 自动判断开发/生产环境
+      // 通过后端代理调用火山引擎 API（异步模式）
       const PROXY_URL = import.meta.env.DEV
-        ? 'http://localhost:3002/api/proxy/volcano/video'  // 开发环境：本地后端
-        : 'https://juxian12345.cn/api/proxy/volcano/video'; // 生产环境：云服务器
+        ? 'http://localhost:3001/api/proxy/volcano/video'  // 开发环境
+        : '/api/proxy/volcano/video'; // 生产环境：相对路径
 
       console.log('🔍 [Volcano] 使用代理地址:', PROXY_URL);
-      safeLog('[Volcano] 通过后端代理调用...');
+      safeLog('[Volcano] 提交异步任务...');
 
+      // 获取 token 用于认证
+      const token = localStorage.getItem('dazzling_star_token');
+      if (!token) {
+        throw new Error('未登录，请先登录');
+      }
+
+      // 提交任务
       const response = await fetch(PROXY_URL, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
         },
         body: JSON.stringify(requestBody)
       });
 
       if (!response.ok) {
         const errorData = await response.json();
-        safeError('[Volcano] 代理请求失败:', errorData);
-        return null;
+        safeError('[Volcano] 提交任务失败:', errorData);
+        throw new Error(errorData.error || '提交任务失败');
       }
 
       const result = await response.json();
 
-      if (result.success && result.data?.video_url) {
-        safeLog(`[Volcano] 视频生成成功: ${result.data.video_url}`);
-        return result.data.video_url;
+      if (!result.success || !result.taskId) {
+        safeError('[Volcano] 未返回taskId:', result);
+        throw new Error('服务器未返回任务ID');
       }
 
-      safeError('[Volcano] 未返回视频URL:', result);
-      return null;
+      const taskId = result.taskId;
+      console.log(`[Volcano] 任务已提交: ${taskId}`);
+      safeLog(`[Volcano] 任务ID: ${taskId}，开始轮询状态...`);
+
+      // 轮询任务状态（每5秒查询一次，最多查询60次=5分钟）
+      return await this.pollTaskStatus(taskId, token);
+
     } catch (error) {
       safeError('[Volcano] 视频生成异常:', error);
       return null;
     }
+  }
+
+  /**
+   * 轮询任务状态
+   */
+  private async pollTaskStatus(taskId: string, token: string, maxAttempts: number = 60): Promise<string | null> {
+    const TASK_URL = import.meta.env.DEV
+      ? `http://localhost:3001/api/proxy/task/${taskId}`
+      : `/api/proxy/task/${taskId}`;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        // 等待5秒再查询
+        await this.sleep(5000);
+
+        console.log(`[Volcano] 查询任务状态 (${attempt}/${maxAttempts})...`);
+
+        const response = await fetch(TASK_URL, {
+          method: 'GET',
+          headers: {
+            'Authorization': `Bearer ${token}`
+          }
+        });
+
+        if (!response.ok) {
+          console.error(`[Volcano] 查询任务失败: HTTP ${response.status}`);
+          continue; // 继续重试
+        }
+
+        const result = await response.json();
+
+        if (result.status === 'completed' && result.resultUrl) {
+          safeLog(`[Volcano] 视频生成成功: ${result.resultUrl}`);
+          return result.resultUrl;
+        }
+
+        if (result.status === 'failed') {
+          safeError(`[Volcano] 视频生成失败:`, result.errorMessage);
+          return null;
+        }
+
+        // status === 'processing'，继续轮询
+        console.log(`[Volcano] 任务处理中... (${attempt}/${maxAttempts})`);
+
+      } catch (error) {
+        console.error(`[Volcano] 查询任务异常:`, error);
+        // 继续重试
+      }
+    }
+
+    // 超过最大尝试次数
+    safeError('[Volcano] 任务超时，未能在5分钟内完成');
+    return null;
+  }
+
+  /**
+   * 延迟函数
+   */
+  private sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
   }
 
   /**

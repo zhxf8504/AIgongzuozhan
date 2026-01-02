@@ -365,17 +365,17 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
     });
   };
 
-  const updateNodePosition = (id: string, x: number, y: number) => {
+  const updateNodePosition = useCallback((id: string, x: number, y: number) => {
     setNodes(prev => prev.map(n => n.id === id ? { ...n, position: { x, y } } : n));
-  };
+  }, []);
 
-  const updateNodeContent = (id: string, content: any) => {
+  const updateNodeContent = useCallback((id: string, content: any) => {
     setNodes(prev => prev.map(n => n.id === id ? { ...n, content: { ...n.content, ...content } } : n));
-  };
+  }, []);
 
-  const updateNodeSize = (id: string, width: number, height: number) => {
+  const updateNodeSize = useCallback((id: string, width: number, height: number) => {
     setNodes(prev => prev.map(n => n.id === id ? { ...n, size: { width, height } } : n));
-  };
+  }, []);
 
   const removeNode = (id: string) => {
     // 清理受影响节点的 inputIds 和 outputIds

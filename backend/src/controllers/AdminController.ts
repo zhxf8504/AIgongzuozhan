@@ -15,27 +15,39 @@ export class AdminController {
       const offset = parseInt(req.query.offset as string) || 0;
       const status = req.query.status as string | undefined;
 
-      const users = await UserModel.list(limit, offset, status);
+      // 使用 JOIN 一次性获取用户和点数，避免 N+1 查询
+      let query = `
+        SELECT
+          u.id, u.email, u.phone, u.role, u.status, u.created_at,
+          COALESCE(up.balance, 0) as points
+        FROM users u
+        LEFT JOIN user_points up ON u.id = up.user_id
+      `;
+      const params: any[] = [];
+
+      if (status) {
+        query += ' WHERE u.status = $1';
+        params.push(status);
+      }
+
+      query += ' ORDER BY u.created_at DESC LIMIT $' + (params.length + 1) + ' OFFSET $' + (params.length + 2);
+      params.push(limit, offset);
+
+      const result = await pool.query(query, params);
       const total = await UserModel.count(status);
 
-      // 为每个用户获取点数余额
-      const usersWithPoints = await Promise.all(
-        users.map(async (user) => {
-          const balance = await PointsModel.getBalance(user.id);
-          return {
-            id: user.id,
-            email: user.email,
-            phone: user.phone,
-            role: user.role,
-            status: user.status,
-            points: balance,
-            createdAt: user.created_at,
-          };
-        })
-      );
+      const users = result.rows.map(row => ({
+        id: row.id,
+        email: row.email,
+        phone: row.phone,
+        role: row.role,
+        status: row.status,
+        points: parseInt(row.points) || 0,
+        createdAt: row.created_at,
+      }));
 
       return res.status(200).json({
-        users: usersWithPoints,
+        users,
         pagination: {
           limit,
           offset,
@@ -206,6 +218,42 @@ export class AdminController {
       });
     } catch (error) {
       console.error('Get API logs error:', error);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+  }
+
+  /**
+   * 删除用户
+   * DELETE /api/admin/users/:id
+   */
+  static async deleteUser(req: AuthRequest, res: Response) {
+    try {
+      const userId = parseInt(req.params.id);
+
+      // 检查用户是否存在
+      const user = await UserModel.findById(userId);
+      if (!user) {
+        return res.status(404).json({ error: 'User not found' });
+      }
+
+      // 不允许删除管理员账户
+      if (user.role === 'admin') {
+        return res.status(403).json({ error: 'Cannot delete admin account' });
+      }
+
+      // 删除用户（数据库外键设置了 CASCADE，关联数据会自动删除）
+      const deleted = await UserModel.delete(userId);
+
+      if (!deleted) {
+        return res.status(500).json({ error: 'Failed to delete user' });
+      }
+
+      return res.status(200).json({
+        message: 'User deleted successfully',
+        userId,
+      });
+    } catch (error) {
+      console.error('Delete user error:', error);
       return res.status(500).json({ error: 'Internal server error' });
     }
   }

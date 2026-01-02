@@ -2,11 +2,11 @@
  * 后端 API 配置和通用请求方法
  */
 
-// 后端 API 基础地址
-export const BACKEND_API_BASE_URL = 'http://localhost:3001';
+// 后端 API 基础地址（生产环境使用空字符串，使用相对路径）
+export const BACKEND_API_BASE_URL = '';
 
 // 开发模式：设置为 true 时跳过后端API调用，使用 mock 数据
-export const DEV_MODE_SKIP_BACKEND = true;
+export const DEV_MODE_SKIP_BACKEND = false;
 
 // Token 存储键
 const TOKEN_KEY = 'dazzling_star_token';
@@ -79,6 +79,13 @@ export async function request<T = any>(
     const data = await response.json();
 
     if (!response.ok) {
+      // 检查是否是无效用户ID错误
+      if (data.code === 'INVALID_USER_ID') {
+        clearToken();
+        window.location.reload();
+        throw new Error('Session expired. Please log in again.');
+      }
+
       throw new Error(data.error || `Request failed with status ${response.status}`);
     }
 

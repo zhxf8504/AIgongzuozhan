@@ -8,6 +8,7 @@ import authRoutes from './routes/auth';
 import pointsRoutes from './routes/points';
 import adminRoutes from './routes/admin';
 import uploadRoutes from './routes/upload';
+import proxyRoutes from './routes/proxy';
 
 // Initialize Express app
 const app = express();
@@ -15,6 +16,10 @@ const app = express();
 // ===========================================
 // Middleware
 // ===========================================
+
+// Trust proxy - 必须在所有其他中间件之前设置
+// 因为我们使用 Nginx 反向代理
+app.set('trust proxy', 1);
 
 // CORS
 app.use(
@@ -31,7 +36,7 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 // Rate limiting
 const limiter = rateLimit({
   windowMs: config.rateLimit.windowMs,
-  max: config.rateLimit.maxRequests,
+  max: config.rateLimit.max,
   message: 'Too many requests from this IP, please try again later',
 });
 app.use('/api/', limiter);
@@ -60,6 +65,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/points', pointsRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/upload', uploadRoutes);
+app.use('/api/proxy', proxyRoutes);
 
 // 404 handler
 app.use((req: Request, res: Response) => {

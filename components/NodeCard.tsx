@@ -23,7 +23,7 @@ import {
   ChevronUp
 } from 'lucide-react';
 import { analyzeScript, generateImagePrompt, generateImage, optimizePrompt, generateBlendPrompt, generateBlendImage, generateDirectorPrompt, generateDirectorImage, generateStoryboardPrompt, generateStoryboardImage, upscaleImage, uploadImage, generateVideoPrompt, generateVideo } from '../services/geminiService';
-import { STYLES, ENGINES, CAMERA_ANGLES, SHOT_SIZES, ANGLE_EN_MAP, SHOT_SIZE_EN_MAP, IMAGE_MODELS, VIDEO_MODELS, VIDEO_MODES, MODEL_MODE_SUPPORT } from '../constants';
+import { STYLES, ENGINES, CAMERA_ANGLES, SHOT_SIZES, ANGLE_EN_MAP, SHOT_SIZE_EN_MAP, IMAGE_MODELS, VIDEO_MODELS, VIDEO_MODES, MODEL_MODE_SUPPORT, CAMERA_MOVEMENTS } from '../constants';
 import { base64ToBlobUrl, revokeBlobUrl, isBase64Image } from '../utils/imageUtils';
 
 interface MaterialPanelData {
@@ -205,6 +205,16 @@ const NodeCard: React.FC<NodeCardProps> = ({
   // 节点容器 ref，用于获取实际高度
   const nodeRef = useRef<HTMLDivElement>(null);
   const paramsRef = useRef<HTMLDivElement>(null);
+
+  // ========== 使用 ref 保存回调函数，防止监听器泄漏 ==========
+  const onUpdatePositionRef = useRef(onUpdatePosition);
+  const onUpdateSizeRef = useRef(onUpdateSize);
+
+  // 每次渲染更新 ref，确保闭包内使用的是最新回调
+  useEffect(() => {
+    onUpdatePositionRef.current = onUpdatePosition;
+    onUpdateSizeRef.current = onUpdateSize;
+  });
 
   // 悬停式参数编辑状态 - 改为手动控制
   const [showParams, setShowParams] = useState(false);
@@ -527,7 +537,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
         rafId = requestAnimationFrame(() => {
           const dx = (e.clientX - startMousePos.x) / scale;
           const dy = (e.clientY - startMousePos.y) / scale;
-          onUpdatePosition(startNodePos.x + dx, startNodePos.y + dy);
+          onUpdatePositionRef.current(startNodePos.x + dx, startNodePos.y + dy);
           rafId = null;
         });
       }
@@ -552,7 +562,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [isDragging, startMousePos, startNodePos, scale, onUpdatePosition]);
+  }, [isDragging, startMousePos, startNodePos, scale]);
 
   // 缩放逻辑
   useEffect(() => {
@@ -578,7 +588,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
       }
       if (isResizing) {
         // 缩放结束时，将新尺寸保存到节点数据
-        onUpdateSize(nodeSize.width, nodeSize.height);
+        onUpdateSizeRef.current(nodeSize.width, nodeSize.height);
       }
       setIsResizing(false);
     };
@@ -595,7 +605,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [isResizing, startMousePos, startSize, scale, nodeSize, onUpdateSize]);
+  }, [isResizing, startMousePos, startSize, scale, nodeSize]);
 
   // 点击三角按钮切换参数区显示
   const handleToggleParams = (e: React.MouseEvent) => {
@@ -1105,7 +1115,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
             const userPrompt = node.content.prompt || '';
 
             // 生成最终视频提示词（AI优化）
-            const finalVideoPrompt = await generateVideoPrompt('', userPrompt);
+            const finalVideoPrompt = await generateVideoPrompt('', userPrompt, node.content.cameraMovement || '静态');
 
             const model = node.content.model || 'veo3.1-pro';
             const videoUrl = await generateVideo(
@@ -1126,7 +1136,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
             const userPrompt = node.content.prompt || '';
 
             // 生成最终视频提示词（AI优化）
-            const finalVideoPrompt = await generateVideoPrompt('勾选的素材图片（序列帧）', userPrompt);
+            const finalVideoPrompt = await generateVideoPrompt('勾选的素材图片（序列帧）', userPrompt, node.content.cameraMovement || '静态');
 
             const model = node.content.model || 'veo3.1-pro';
             console.log(`🎞️ 序列帧模式：一次性发送 ${filteredImageUrls.length} 张图片生成视频`);
@@ -1153,7 +1163,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
             const userPrompt = node.content.prompt || '';
 
             // 生成最终视频提示词（AI优化）
-            const finalVideoPrompt = await generateVideoPrompt('首尾帧过渡', userPrompt);
+            const finalVideoPrompt = await generateVideoPrompt('首尾帧过渡', userPrompt, node.content.cameraMovement || '静态');
 
             const model = node.content.model || 'veo3.1-pro';
             console.log(`🎬 首尾帧模式：首帧 + 尾帧 → 生成 1 个过渡视频`);
@@ -1180,7 +1190,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
             const userPrompt = node.content.prompt || '';
 
             // 生成最终视频提示词（AI优化，只生成一次）
-            const finalVideoPrompt = await generateVideoPrompt('勾选的素材图片', userPrompt);
+            const finalVideoPrompt = await generateVideoPrompt('勾选的素材图片', userPrompt, node.content.cameraMovement || '静态');
 
             for (let i = 0; i < filteredImageUrls.length; i++) {
               const imageUrl = filteredImageUrls[i];
@@ -2281,7 +2291,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
         style={{
           left: node.position.x + nodeSize.width / 2 - 10, // 居中，减去按钮一半宽度
           top: node.position.y + (nodeRef.current?.offsetHeight || nodeSize.height) + 2, // 节点底部下方2px
-          zIndex: 9999, // 确保始终在最上层
+          zIndex: isSelected ? 102 : 3, // 相对于父节点标题（z-index: 101/2）+ 1
         }}
         onClick={handleToggleParams}
         title={showParams ? "收起参数" : "展开参数"}
@@ -2775,6 +2785,23 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 </select>
               </div>
 
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>镜头选择</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.cameraMovement || '静态'}
+                  onChange={(e) => {
+                    onUpdateContent({ cameraMovement: e.target.value });
+                    handleParamsInteraction();
+                  }}
+                >
+                  {CAMERA_MOVEMENTS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+                </select>
+                <div className="text-[9px] text-gray-500 mt-1">
+                  {CAMERA_MOVEMENTS.find(m => m.value === (node.content.cameraMovement || '静态'))?.desc}
+                </div>
+              </div>
+
               {/* 首尾帧模式：图片顺序调整 */}
               {(node.content.mode || VideoGenerationMode.FIRST_FRAME) === VideoGenerationMode.FIRST_LAST_FRAME && (() => {
                 const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
@@ -3083,4 +3110,22 @@ const NodeCard: React.FC<NodeCardProps> = ({
   );
 };
 
-export default React.memo(NodeCard);
+export default React.memo(NodeCard, (prevProps, nextProps) => {
+  // 自定义比较函数：只有这些属性改变时才重新渲染
+  // 忽略回调函数的引用变化，防止父组件重渲染导致所有子组件重渲染
+  return (
+    prevProps.node.id === nextProps.node.id &&
+    prevProps.node.position.x === nextProps.node.position.x &&
+    prevProps.node.position.y === nextProps.node.position.y &&
+    prevProps.node.size?.width === nextProps.node.size?.width &&
+    prevProps.node.size?.height === nextProps.node.size?.height &&
+    prevProps.node.content === nextProps.node.content &&
+    prevProps.node.status === nextProps.node.status &&
+    prevProps.node.locked === nextProps.node.locked &&
+    prevProps.isSelected === nextProps.isSelected &&
+    prevProps.scale === nextProps.scale &&
+    prevProps.allNodes.length === nextProps.allNodes.length &&
+    prevProps.templates.length === nextProps.templates.length &&
+    prevProps.materialPanels === nextProps.materialPanels
+  );
+});

@@ -18,6 +18,9 @@ const app = express();
 // Middleware
 // ===========================================
 
+// Trust proxy - 必须在所有其他中间件之前设置
+app.set('trust proxy', 1);
+
 // CORS
 app.use(
   cors({
@@ -33,7 +36,7 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 // Rate limiting
 const limiter = rateLimit({
   windowMs: config.rateLimit.windowMs,
-  max: config.rateLimit.maxRequests,
+  max: config.rateLimit.max,
   message: 'Too many requests from this IP, please try again later',
 });
 app.use('/api/', limiter);

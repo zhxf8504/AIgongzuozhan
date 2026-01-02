@@ -12,6 +12,7 @@ router.use(requireAdmin);
 router.get('/users', AdminController.getUsers);
 router.post('/users/:id/approve', AdminController.approveUser);
 router.post('/users/:id/adjust-points', AdminController.adjustPoints);
+router.delete('/users/:id', AdminController.deleteUser);
 
 // 数据统计
 router.get('/stats', AdminController.getStats);

@@ -108,7 +108,7 @@ export class PointsModel {
         `INSERT INTO points_records (user_id, type, amount, balance_after, description, related_id)
          VALUES ($1, 'consume', $2, $3, $4, $5)
          RETURNING *`,
-        [-amount, userId, newBalance, description, relatedId]
+        [userId, -amount, newBalance, description, relatedId]
       );
 
       await client.query('COMMIT');
