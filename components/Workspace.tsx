@@ -1,10 +1,14 @@
 
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { NodeType, NodeData, Connection, StyleType, EngineType, MaterialItem } from '../types';
+import { flushSync } from 'react-dom';
+import { NodeType, NodeData, Connection, StyleType, EngineType, MaterialItem, StoryboardExpandPanel as StoryboardExpandPanelType } from '../types';
 import NodeCard from './NodeCard';
 import { MaterialPanel } from './MaterialPanel';
+import StoryboardExpandPanel from './StoryboardExpandPanel';
+import { screenToCanvas, saveToHistory, detectCycle, distanceToConnectionPoint, HistoryState } from '../utils/canvasUtils';
 import {
   FileText,
+  Sparkles,
   User,
   Map as MapIcon,
   Layers,
@@ -22,9 +26,15 @@ import {
   Minimize2,
   Trash2,
   BookmarkPlus,
-  FolderOpen
+  FolderOpen,
+  X,
+  Check,
+  Wand2
 } from 'lucide-react';
 import { consumePoints } from '../services/pointsService';
+import { downloadImage } from '../utils/downloadImage';
+import * as workflowService from '../services/workflowService';
+import { getToken } from '../services/backendApi';
 
 interface WorkspaceProps {
   initialPoints: number;
@@ -32,6 +42,11 @@ interface WorkspaceProps {
 }
 
 const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) => {
+  // 工作流ID（用于后端存储）
+  const [currentWorkflowId, setCurrentWorkflowId] = useState<string | null>(null);
+  const [isLoadingWorkflow, setIsLoadingWorkflow] = useState(true);
+
+  // 🔄 刷新后画布为空（不加载 localStorage 缓存）
   const [nodes, setNodes] = useState<NodeData[]>([]);
   const [connections, setConnections] = useState<Connection[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -57,14 +72,8 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
   });
 
   // 历史记录（撤销/重做）
-  const [history, setHistory] = useState<Array<{
-    nodes: NodeData[];
-    connections: Connection[];
-  }>>([]);
+  const [history, setHistory] = useState<HistoryState[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
-
-  // 用于跟踪是否是撤销操作导致的状态更新
-  const isUndoing = useRef(false);
 
   // 框选状态
   const [isSelecting, setIsSelecting] = useState(false);
@@ -79,6 +88,18 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
   const [isConnecting, setIsConnecting] = useState(false);
   const [connectingFrom, setConnectingFrom] = useState<{ nodeId: string; position: { x: number; y: number } } | null>(null);
   const [connectionMousePos, setConnectionMousePos] = useState({ x: 0, y: 0 });
+
+  // v3.6.0 上传下载节点多输出选择菜单
+  const [imageSelectionMenu, setImageSelectionMenu] = useState<{
+    visible: boolean;
+    sourceNodeId: string;
+    targetNodeId: string;
+    images: string[]; // 源节点的图片列表
+    position: { x: number; y: number }; // 菜单显示位置（目标节点输入点附近）
+  } | null>(null);
+
+  // 🔧 使用 ref 保存最新的连接状态，解决闭包问题
+  const connectingFromRef = useRef<{ nodeId: string; position: { x: number; y: number } } | null>(null);
 
   // 模板管理状态
   interface PromptTemplate {
@@ -104,6 +125,38 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
 
   const [materialPanels, setMaterialPanels] = useState<Map<string, MaterialPanelData>>(new Map());
 
+  // v3.0.5 分镜展开面板管理
+  const [expandPanels, setExpandPanels] = useState<Map<string, StoryboardExpandPanelType>>(new Map());
+
+  // v3.0.5 展开面板到节点的连接关系
+  const [expandPanelConnections, setExpandPanelConnections] = useState<Array<{
+    expandPanelId: string;
+    targetNodeId: string;
+  }>>([]);
+
+  // v3.0.5 递归展开编辑状态
+  const [recursiveExpandState, setRecursiveExpandState] = useState<{
+    visible: boolean;
+    panelId: string;
+    cellIndex: number;
+    prompt: string;
+    gridCount: 4 | 9;
+  } | null>(null);
+
+  // 强制刷新计数器（用于强制触发重渲染）
+  const [, forceUpdate] = useState(0);
+  const triggerRender = useCallback(() => {
+    forceUpdate(prev => prev + 1);
+  }, []);
+
+  // SVG 重绘触发器 - 减少重绘次数，避免破坏 React Diff
+  const [svgRenderKey, setSvgRenderKey] = useState(0);
+  const forceRedrawConnections = useCallback(() => {
+    // 单次触发，避免多次重绘
+    requestAnimationFrame(() => {
+      setSvgRenderKey(prev => prev + 1);
+    });
+  }, []);
 
   // 从 localStorage 加载模板
   useEffect(() => {
@@ -112,6 +165,201 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
       setTemplates(JSON.parse(savedTemplates));
     }
   }, []);
+
+  // 🔄 初始化：从后端加载工作流（如果已登录）
+  useEffect(() => {
+    const initWorkflow = async () => {
+      const token = getToken();
+
+      if (!token) {
+        // 未登录，直接使用localStorage数据
+        console.log('📭 未登录，使用本地缓存');
+        setIsLoadingWorkflow(false);
+        return;
+      }
+
+      try {
+        // 🔄 刷新后不加载已有工作流，始终创建新的空白工作流
+        console.log('➕ 创建新的空白工作流');
+        const { workflow } = await workflowService.createWorkflow({
+          name: `工作流 ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString()}`,
+          description: '空白工作流',
+          nodes_data: [],  // 空节点
+          connections_data: [],  // 空连接
+        });
+        setCurrentWorkflowId(workflow.id);
+        localStorage.setItem('current_workflow_id', workflow.id);
+        console.log(`✅ 空白工作流创建成功: ${workflow.name}`);
+      } catch (error) {
+        console.error('❌ 工作流初始化失败:', error);
+      } finally {
+        setIsLoadingWorkflow(false);
+      }
+    };
+
+    initWorkflow();
+  }, []); // 只在组件挂载时执行一次
+
+  // ✅ 自动保存画布数据到后端（防抖2秒）
+  useEffect(() => {
+    // 如果正在加载或未登录，跳过保存
+    if (isLoadingWorkflow || !currentWorkflowId) {
+      return;
+    }
+
+    // 防抖保存到后端
+    const timer = setTimeout(async () => {
+      try {
+        await workflowService.updateWorkflow(currentWorkflowId, {
+          nodes_data: nodes,
+          connections_data: connections,
+        });
+        console.log('💾 工作流自动保存成功');
+      } catch (error) {
+        console.error('❌ 工作流自动保存失败:', error);
+      }
+    }, 2000);
+
+    return () => clearTimeout(timer);
+  }, [nodes, connections, currentWorkflowId, isLoadingWorkflow]);
+
+  // ✅ 保留localStorage作为离线缓存（只保存核心状态，不保存图片和生成结果）
+  useEffect(() => {
+    try {
+      // ⚡ 激进过滤：只保存节点结构和轻量级状态，不保存任何大字段
+      const nodesToSave = nodes.map(node => {
+        // 白名单模式：只保留这些核心字段
+        const coreFields: Record<string, any> = {
+          // 节点元数据
+          engine: node.content.engine || null,
+
+          // 任务状态（轻量级）
+          status: node.content.status || 'idle',
+          taskId: node.content.taskId || null,
+          progress: node.content.progress || 0,
+
+          // 配置参数（轻量级）
+          intensity: node.content.intensity || null,
+          style: node.content.style || null,
+          aspectRatio: node.content.aspectRatio || null,
+
+          // 文本内容（如果不太大）
+          text: typeof node.content.text === 'string' && node.content.text.length < 1000
+            ? node.content.text
+            : null,
+          name: typeof node.content.name === 'string' && node.content.name.length < 100
+            ? node.content.name
+            : null,
+
+          // 错误信息
+          errorMessage: node.content.errorMessage || null
+        };
+
+        // 移除 null 值以减小大小
+        const compactContent: Record<string, any> = {};
+        for (const key in coreFields) {
+          if (coreFields[key] !== null) {
+            compactContent[key] = coreFields[key];
+          }
+        }
+
+        return {
+          id: node.id,
+          type: node.type,
+          position: node.position,
+          size: node.size,
+          inputIds: node.inputIds,
+          outputIds: node.outputIds,
+          status: node.status,
+          locked: node.locked,
+          content: compactContent
+        };
+      });
+
+      const saveData = JSON.stringify(nodesToSave);
+      const sizeInKB = (saveData.length / 1024).toFixed(2);
+      console.log(`💾 保存画布数据: ${nodes.length} 个节点, 大小: ${sizeInKB}KB`);
+
+      localStorage.setItem('workspace_nodes', saveData);
+    } catch (error) {
+      console.error('保存画布数据失败:', error);
+      // 如果仍然超限，清空旧数据
+      if (error instanceof DOMException && error.name === 'QuotaExceededError') {
+        console.warn('⚠️ localStorage 配额已满，清空旧数据');
+        localStorage.removeItem('workspace_nodes');
+        alert('画布数据过大，已清空本地缓存。建议使用"导出工作流"功能手动保存。');
+      }
+    }
+  }, [nodes]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('workspace_connections', JSON.stringify(connections));
+    } catch (error) {
+      console.error('保存连接数据失败:', error);
+    }
+  }, [connections]);
+
+  // ✅ 页面加载时恢复细节重绘任务状态
+  useEffect(() => {
+    const restoreDetailRefineTasks = async () => {
+      const token = localStorage.getItem('dazzling_star_token');
+      if (!token) return;
+
+      for (const node of nodes) {
+        // 只处理细节重绘节点
+        if (node.type !== NodeType.DETAIL_REFINE) continue;
+
+        // 如果节点有 taskId 但没有 outputImage，说明任务可能已完成但状态未恢复
+        if (node.content.taskId && !node.content.outputImage) {
+          try {
+            console.log(`🔄 恢复细节重绘任务状态: ${node.content.taskId}`);
+
+            const response = await fetch(`/api/render-tasks/${node.content.taskId}`, {
+              headers: {
+                'Authorization': `Bearer ${token}`
+              }
+            });
+
+            if (!response.ok) continue;
+
+            const task = await response.json();
+
+            console.log(`📊 任务 ${node.content.taskId} 状态:`, task.status);
+
+            // 如果任务已完成，更新节点状态
+            if (task.status === 'succeeded' && task.outputUrl) {
+              console.log(`✅ 恢复完成的任务: ${node.content.taskId}`);
+
+              updateNodeContent(node.id, {
+                ...node.content,
+                outputImage: task.outputUrl,
+                status: 'completed',
+                progress: 100
+              });
+            } else if (task.status === 'failed') {
+              console.log(`❌ 任务失败: ${node.content.taskId}`);
+
+              updateNodeContent(node.id, {
+                ...node.content,
+                status: 'failed',
+                errorMessage: task.errorMessage || '渲染失败'
+              });
+            }
+          } catch (error) {
+            console.error(`恢复任务状态失败:`, error);
+          }
+        }
+      }
+    };
+
+    // 延迟执行，确保组件完全加载后再恢复状态
+    const timer = setTimeout(() => {
+      restoreDetailRefineTasks();
+    }, 500);
+
+    return () => clearTimeout(timer);
+  }, []); // 只在组件首次加载时执行一次
 
   // 保存模板到 localStorage
   const saveTemplatesToStorage = (newTemplates: PromptTemplate[]) => {
@@ -152,59 +400,300 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
     }
   };
 
+  // v3.0.5 创建分镜展开面板
+  const handleCreateExpandPanel = useCallback((
+    sourceNodeId: string,
+    sourceGridIndex: number,
+    gridCount: 4 | 9,
+    imageUrl: string,
+    prompt: string
+  ): string => { // 返回panelId
+    // 生成唯一面板ID
+    const panelId = `expand-panel-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
+
+    // 查找源节点位置
+    const sourceNode = nodes.find(n => n.id === sourceNodeId);
+    if (!sourceNode) {
+      console.error('找不到源节点:', sourceNodeId);
+      return panelId;
+    }
+
+    // v3.2.0 自动排列算法
+    const PANEL_WIDTH = 320;
+    const PANEL_HEIGHT = 200;
+    const HORIZONTAL_SPACING = 20; // 横向间距
+    const VERTICAL_SPACING = 20; // 纵向间距
+    const FIRST_PANEL_OFFSET = 100; // 第一个面板距离源节点的距离
+    const VIEWPORT_MARGIN = 50; // 视口边缘留白
+
+    // 获取同源节点的所有展开面板（按创建时间排序）
+    const siblingPanels = Array.from(expandPanels.values())
+      .filter(p => p.sourceNodeId === sourceNodeId)
+      .sort((a, b) => a.createdAt - b.createdAt);
+
+    const sourceNodeScreenX = sourceNode.position.x * scale + pan.x;
+    const sourceNodeScreenY = sourceNode.position.y * scale + pan.y;
+    const nodeWidth = sourceNode.size?.width || 320;
+    const nodeScreenWidth = nodeWidth * scale;
+
+    let panelPosition: { x: number; y: number };
+
+    if (siblingPanels.length === 0) {
+      // 第一个面板：源节点右侧100px
+      panelPosition = {
+        x: sourceNodeScreenX + nodeScreenWidth + FIRST_PANEL_OFFSET,
+        y: sourceNodeScreenY
+      };
+    } else {
+      // 后续面板：横向排列，超出视口换行
+      const lastPanel = siblingPanels[siblingPanels.length - 1];
+      const nextX = lastPanel.position.x + lastPanel.size.width + HORIZONTAL_SPACING;
+
+      // 检查是否超出视口宽度
+      const viewportWidth = window.innerWidth;
+      if (nextX + PANEL_WIDTH + VIEWPORT_MARGIN > viewportWidth) {
+        // 换行：找到当前行所有面板的最大高度
+        let currentRowMaxBottom = lastPanel.position.y + lastPanel.size.height;
+
+        // 向前查找同一行的面板
+        for (let i = siblingPanels.length - 2; i >= 0; i--) {
+          const panel = siblingPanels[i];
+          if (Math.abs(panel.position.y - lastPanel.position.y) < 10) {
+            // 同一行
+            currentRowMaxBottom = Math.max(currentRowMaxBottom, panel.position.y + panel.size.height);
+          } else {
+            break;
+          }
+        }
+
+        // 换行到下一行
+        panelPosition = {
+          x: sourceNodeScreenX + nodeScreenWidth + FIRST_PANEL_OFFSET,
+          y: currentRowMaxBottom + VERTICAL_SPACING
+        };
+      } else {
+        // 继续横向排列
+        panelPosition = {
+          x: nextX,
+          y: lastPanel.position.y
+        };
+      }
+    }
+
+    console.log('📍 展开面板位置计算 (v3.2.0 自动排列):', {
+      源节点ID: sourceNodeId,
+      同源面板数量: siblingPanels.length,
+      是否换行: siblingPanels.length > 0 && panelPosition.x === sourceNodeScreenX + nodeScreenWidth + FIRST_PANEL_OFFSET && panelPosition.y !== sourceNodeScreenY,
+      最终位置: panelPosition,
+      视口宽度: window.innerWidth
+    });
+
+    // 创建新面板数据
+    const newPanel: StoryboardExpandPanelType = {
+      id: panelId,
+      sourceNodeId,
+      sourceGridIndex,
+      gridCount,
+      imageUrl,
+      prompt,
+      position: panelPosition,
+      size: { width: 320, height: 200 }, // 与普通节点大小一致
+      createdAt: Date.now()
+    };
+
+    // 添加到展开面板集合
+    setExpandPanels(prev => {
+      const newMap = new Map(prev);
+      newMap.set(panelId, newPanel);
+      return newMap;
+    });
+
+    // 调试信息：检查imageUrl
+    const imageUrlType = imageUrl.startsWith('data:') ? 'Base64' : (imageUrl.startsWith('http') ? 'URL' : '未知格式');
+    const imageUrlLength = imageUrl.length;
+    console.log('✅ 展开面板已创建:', panelId, '来源格子:', sourceGridIndex, '宫格数:', gridCount);
+    console.log('   图片URL类型:', imageUrlType, '长度:', imageUrlLength, '字符');
+    console.log('   图片URL前100字符:', imageUrl.substring(0, 100) + '...');
+    console.log('   面板位置:', panelPosition, '面板大小:', newPanel.size);
+
+    return panelId; // 返回panelId供异步更新使用
+  }, [nodes, scale, pan, expandPanels]);
+
+  // v3.0.5 更新展开面板的图片URL（用于异步生成完成后）
+  const handleUpdateExpandPanelImage = useCallback((panelId: string, imageUrl: string) => {
+    setExpandPanels(prev => {
+      const newMap = new Map(prev);
+      const panel = newMap.get(panelId);
+      if (panel) {
+        newMap.set(panelId, {
+          ...panel,
+          imageUrl
+        });
+        console.log('✅ 展开面板图片已更新:', panelId, '图片长度:', imageUrl.length);
+      } else {
+        console.error('❌ 找不到展开面板:', panelId);
+      }
+      return newMap;
+    });
+  }, []);
+
+  // v3.0.5 处理递归展开格子点击
+  const handleRecursiveExpandClick = useCallback((panelId: string, cellIndex: number) => {
+    const panel = expandPanels.get(panelId);
+    if (!panel) {
+      console.error('找不到展开面板:', panelId);
+      return;
+    }
+
+    // 打开编辑窗口，初始提示词为父面板的提示词
+    setRecursiveExpandState({
+      visible: true,
+      panelId,
+      cellIndex,
+      prompt: panel.prompt || '',
+      gridCount: 9 // 默认9宫格
+    });
+
+    console.log('🔄 打开递归展开编辑窗口: 面板', panelId, '格子', cellIndex);
+  }, [expandPanels]);
+
+  // v3.0.5 保存递归展开
+  const handleSaveRecursiveExpand = useCallback(async () => {
+    if (!recursiveExpandState) return;
+
+    const { panelId, cellIndex, prompt, gridCount } = recursiveExpandState;
+    const parentPanel = expandPanels.get(panelId);
+
+    if (!parentPanel) {
+      console.error('找不到父面板:', panelId);
+      setRecursiveExpandState(null);
+      return;
+    }
+
+    // ✅ 立即关闭编辑窗口，后台继续生成
+    setRecursiveExpandState(null);
+
+    try {
+      // 扣除点数
+      const success = await handleConsumePoints(10, `递归展开面板${panelId}的第${cellIndex}格`);
+      if (!success) {
+        return;
+      }
+
+      // 获取父面板的完整宫格图
+      const fullGridImage = parentPanel.imageUrl;
+      if (!fullGridImage) {
+        alert('父面板图片丢失，无法展开');
+        return;
+      }
+
+      // ✂️ 从父面板的宫格图中切割出单个格子的图片
+      const { cropGridCell } = await import('../utils/imageCrop');
+
+      // 父面板的宫格配置
+      const parentGridCols = parentPanel.gridCount === 4 ? 2 : 3;
+      const parentGridRows = parentPanel.gridCount === 4 ? 2 : 3;
+
+      console.log('🔍 递归展开切割参数:', {
+        父面板ID: panelId,
+        格子索引: cellIndex,
+        父面板宫格: `${parentGridCols}x${parentGridRows}`
+      });
+
+      // 切割出单个格子的图片
+      const singleCellImage = await cropGridCell(
+        fullGridImage,
+        cellIndex,
+        parentGridCols,
+        parentGridRows
+      );
+
+      console.log('✅ 递归展开单格图片已切割, 大小:', singleCellImage.length, '字符');
+
+      // 构建完整的提示词，包含宫格数量信息
+      const fullPrompt = `请根据参考图生成${gridCount}宫格图片（${gridCount === 4 ? '2x2' : '3x3'}），每个格子展示不同的角度或场景。
+
+用户提示词：${prompt}`;
+
+      console.log('🎨 递归展开调用AI生成宫格图:', {
+        宫格数: gridCount,
+        提示词长度: fullPrompt.length,
+        参考图大小: singleCellImage.length
+      });
+
+      // 使用切割后的单张图片作为参考图生成新的宫格图
+      const { generateStoryboardImage } = await import('../services/geminiService');
+      const model = 'gemini-3-pro-image-preview';
+      const expandedImage = await generateStoryboardImage(
+        fullPrompt, // ✅ 使用完整提示词，明确告知宫格数量
+        singleCellImage, // ✅ 使用切割后的单张图片
+        '16:9',
+        model
+      );
+
+      console.log('🖼️ 递归展开AI生成完成:', {
+        成功: !!expandedImage,
+        图片大小: expandedImage?.length || 0
+      });
+
+      if (expandedImage) {
+        // 生成新面板ID
+        const newPanelId = `expand-panel-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
+
+        // 计算新面板位置：在父面板右侧400px处（屏幕坐标）
+        const newPanelPosition = {
+          x: parentPanel.position.x + 400,
+          y: parentPanel.position.y
+        };
+
+        // 创建新面板数据
+        const newPanel: StoryboardExpandPanelType = {
+          id: newPanelId,
+          sourceNodeId: parentPanel.sourceNodeId, // 保留原始节点ID
+          sourceGridIndex: cellIndex, // 记录父面板的格子索引
+          gridCount,
+          imageUrl: expandedImage,
+          prompt,
+          parentPanelId: panelId, // 设置父面板ID
+          position: newPanelPosition,
+          size: { width: 500, height: 400 },
+          createdAt: Date.now()
+        };
+
+        // 添加到展开面板集合
+        setExpandPanels(prev => {
+          const newMap = new Map(prev);
+          newMap.set(newPanelId, newPanel);
+          return newMap;
+        });
+
+        console.log('✅ 递归展开面板已创建:', newPanelId, '来源面板:', panelId, '格子:', cellIndex);
+      }
+    } catch (error) {
+      console.error('递归展开失败:', error);
+      alert('递归展开失败，请重试');
+    }
+  }, [recursiveExpandState, expandPanels, handleConsumePoints]);
+
+  // 手动保存历史记录
+  const saveHistory = useCallback(() => {
+    const currentState: HistoryState = { nodes, connections };
+    const result = saveToHistory(currentState, history, historyIndex);
+    if (result.newHistory !== history) {
+      setHistory(result.newHistory);
+      setHistoryIndex(result.newIndex);
+    }
+  }, [nodes, connections, history, historyIndex]);
+
   // 撤销操作
   const handleUndo = () => {
     if (historyIndex > 0) {
-      isUndoing.current = true;
       const prevState = history[historyIndex - 1];
       setNodes(JSON.parse(JSON.stringify(prevState.nodes)));
       setConnections(JSON.parse(JSON.stringify(prevState.connections)));
       setHistoryIndex(prev => prev - 1);
     }
   };
-
-  // 自动保存历史记录（监听 nodes 和 connections 变化）
-  useEffect(() => {
-    if (isUndoing.current) {
-      isUndoing.current = false;
-      return;
-    }
-
-    // 跳过初始渲染
-    if (nodes.length === 0 && connections.length === 0 && history.length === 0) {
-      // 保存初始状态
-      setHistory([{ nodes: [], connections: [] }]);
-      setHistoryIndex(0);
-      return;
-    }
-
-    // 保存当前状态
-    const currentState = {
-      nodes: JSON.parse(JSON.stringify(nodes)),
-      connections: JSON.parse(JSON.stringify(connections))
-    };
-
-    // 检查是否与历史记录最后一项相同
-    if (historyIndex >= 0 && history[historyIndex]) {
-      const lastState = history[historyIndex];
-      if (JSON.stringify(lastState) === JSON.stringify(currentState)) {
-        return; // 状态没有变化，不保存
-      }
-    }
-
-    // 截断 historyIndex 之后的历史记录
-    const newHistory = history.slice(0, historyIndex + 1);
-    newHistory.push(currentState);
-
-    // 限制历史记录数量为50
-    if (newHistory.length > 50) {
-      newHistory.shift();
-      setHistory(newHistory);
-    } else {
-      setHistory(newHistory);
-      setHistoryIndex(prev => prev + 1);
-    }
-  }, [nodes, connections]);
 
   // 监听空格键状态
   useEffect(() => {
@@ -222,6 +711,10 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
       if (e.key === 'Escape') {
         if (previewImage) {
           setPreviewImage(null);
+        }
+        // v3.0.5 关闭递归展开编辑窗口
+        if (recursiveExpandState) {
+          setRecursiveExpandState(null);
         }
       }
     };
@@ -251,6 +744,7 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
     { type: NodeType.STORYBOARD, label: '分镜', icon: <Grid size={20} />, color: 'indigo' },
     { type: NodeType.IMAGE_EDIT, label: '编辑', icon: <Scissors size={20} />, color: 'pink' },
     { type: NodeType.SUPER_RES, label: '超分', icon: <Maximize size={20} />, color: 'yellow' },
+    { type: NodeType.DETAIL_REFINE, label: '局部重绘', icon: <Wand2 size={20} />, color: 'violet' },
     { type: NodeType.UPLOAD, label: '上传下载', icon: <Upload size={20} />, color: 'cyan' },
     { type: NodeType.VIDEO, label: '视频', icon: <Film size={20} />, color: 'emerald' },
   ];
@@ -263,8 +757,16 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
       case NodeType.SCENE: return { ...base, name: '', type: '', atmosphere: '', elements: '', style: StyleType.REALISTIC, image: null, prompt: '', ...overrides };
       case NodeType.BLEND: return { ...base, characters: [], scene: null, image: null, prompt: '' };
       case NodeType.DIRECTOR: return { ...base, angle: '平视', shot: '中景', light: '自然光', composition: '三分法', image: null };
-      case NodeType.STORYBOARD: return { ...base, mode: '9个不同角度', image: null, storyboard: null };
+      case NodeType.STORYBOARD: return { ...base, image: null, storyboard: null };
       case NodeType.VIDEO: return { ...base, inputs: [], videos: [] };
+      case NodeType.DETAIL_REFINE: return {
+        inputImage: null,  // 输入图片
+        outputImage: null, // 输出图片
+        intensity: 'medium', // 修复强度：light | medium | heavy
+        status: 'idle', // idle | submitting | queued | running | completed | failed
+        taskId: null, // RunningHub 任务ID
+        progress: 0 // 进度 0-100
+      };
       default: return base;
     }
   };
@@ -306,6 +808,7 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
       status: 'idle',
     };
     setNodes(prev => [...prev, newNode]);
+
     return newNode;
   };
 
@@ -366,11 +869,140 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
   };
 
   const updateNodePosition = useCallback((id: string, x: number, y: number) => {
-    setNodes(prev => prev.map(n => n.id === id ? { ...n, position: { x, y } } : n));
-  }, []);
+    setNodes(prev => {
+      // 查找被拖动的节点
+      const draggedNode = prev.find(n => n.id === id);
+      if (!draggedNode) return prev;
+
+      // 检查被拖动的节点是否在选中列表中
+      const isInSelection = selectedNodeIds.includes(id);
+
+      if (isInSelection && selectedNodeIds.length > 1) {
+        // 批量拖动：计算偏移量并应用到所有选中的节点
+        const dx = x - draggedNode.position.x;
+        const dy = y - draggedNode.position.y;
+
+        return prev.map(n => {
+          if (selectedNodeIds.includes(n.id)) {
+            return {
+              ...n,
+              position: {
+                x: n.position.x + dx,
+                y: n.position.y + dy
+              }
+            };
+          }
+          return n;
+        });
+      } else {
+        // 单个节点拖动
+        return prev.map(n => n.id === id ? { ...n, position: { x, y } } : n);
+      }
+    });
+  }, [selectedNodeIds]);
 
   const updateNodeContent = useCallback((id: string, content: any) => {
-    setNodes(prev => prev.map(n => n.id === id ? { ...n, content: { ...n.content, ...content } } : n));
+    // 第一步：更新节点内容
+    setNodes(prev => {
+      const newNodes = prev.map(n => n.id === id ? { ...n, content: { ...n.content, ...content } } : n);
+      return newNodes;
+    });
+
+    // 第二步：延迟到下一个事件循环，确保节点状态更新完成后再同步素材弹窗
+    setTimeout(() => {
+      setNodes(currentNodes => {
+        // 🔄 同步更新素材弹窗：如果更新的节点连接到视频节点，且有新的图片数据，同步到素材弹窗
+        const updatedNode = currentNodes.find(n => n.id === id);
+        if (updatedNode && updatedNode.outputIds.length > 0) {
+          // 检查是否有视频节点连接到这个节点
+          const connectedVideoNodes = updatedNode.outputIds
+            .map(outputId => currentNodes.find(n => n.id === outputId))
+            .filter(n => n && n.type === NodeType.VIDEO);
+
+          if (connectedVideoNodes.length > 0) {
+            // ✅ 从更新后的完整 content 中获取图片URL
+            let imageUrls: string[] = [];
+            const fullContent = updatedNode.content;
+
+            if (fullContent.uploadedUrls && Array.isArray(fullContent.uploadedUrls)) {
+              imageUrls = fullContent.uploadedUrls;
+              console.log(`📤 [同步检测] 上传节点更新，图片数量: ${imageUrls.length}`);
+            } else if (fullContent.upscaledImages && Array.isArray(fullContent.upscaledImages)) {
+              imageUrls = fullContent.upscaledImages;
+              console.log(`🔍 [同步检测] 超分节点更新，图片数量: ${imageUrls.length}`);
+            } else if (fullContent.croppedImages && Array.isArray(fullContent.croppedImages)) {
+              imageUrls = fullContent.croppedImages;
+              console.log(`✂️ [同步检测] 编辑节点更新，图片数量: ${imageUrls.length}`);
+            } else if (fullContent.outputImage) {
+              // 🆕 细节重绘节点：输出图片（outputImage）
+              imageUrls = [fullContent.outputImage];
+              console.log(`🖌️ [同步检测] 细节重绘节点更新，输出图片存在`);
+            } else if (fullContent.image) {
+              imageUrls = [fullContent.image];
+              console.log(`🖼️ [同步检测] 单图节点更新`);
+            }
+
+            // 如果有新图片，更新所有连接的视频节点的素材弹窗
+            if (imageUrls.length > 0) {
+              setMaterialPanels(prevPanels => {
+                const newMap = new Map(prevPanels);
+
+                connectedVideoNodes.forEach(videoNode => {
+                  if (!videoNode) return;
+
+                  const existing = newMap.get(videoNode.id);
+                  if (existing) {
+                    // 素材弹窗已存在，追加新图片（去重）
+                    const existingUrls = existing.materials.map(m => m.url);
+                    const newImages = imageUrls.filter(url => !existingUrls.includes(url));
+
+                    if (newImages.length > 0) {
+                      const nextOrder = existing.materials.length;
+                      const newMaterials: MaterialItem[] = newImages.map((url, idx) => ({
+                        id: `material-${Date.now()}-${idx}`,
+                        url,
+                        selected: false,
+                        order: nextOrder + idx
+                      }));
+
+                      console.log(`🔄 [同步更新] 节点 ${id} 更新后，向视频节点 ${videoNode.id} 的素材弹窗追加 ${newImages.length} 张图片`);
+
+                      newMap.set(videoNode.id, {
+                        ...existing,
+                        materials: [...existing.materials, ...newMaterials]
+                      });
+                    }
+                  } else {
+                    // 素材弹窗不存在，创建新的
+                    const panelId = `panel-${videoNode.id}-${Date.now()}`;
+                    const materials: MaterialItem[] = imageUrls.map((url, idx) => ({
+                      id: `material-${Date.now()}-${idx}`,
+                      url,
+                      selected: false,
+                      order: idx
+                    }));
+
+                    console.log(`✨ [同步创建] 节点 ${id} 更新后，为视频节点 ${videoNode.id} 创建素材弹窗，包含 ${materials.length} 张图片`);
+
+                    newMap.set(videoNode.id, {
+                      id: panelId,
+                      videoNodeId: videoNode.id,
+                      position: { x: videoNode.position.x + 400, y: videoNode.position.y },
+                      size: { width: 350, height: 400 },
+                      materials
+                    });
+                  }
+                });
+
+                return newMap;
+              });
+            }
+          }
+        }
+
+        return currentNodes; // 返回当前节点状态，不再修改
+      });
+    }, 0);
   }, []);
 
   const updateNodeSize = useCallback((id: string, width: number, height: number) => {
@@ -440,135 +1072,542 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
         return n;
       }));
     }
+
+    // 手动保存历史记录
+    setTimeout(() => saveHistory(), 0);
   };
 
   const handleConnect = (sourceId: string, targetId: string) => {
+    // 🛡️ 环路检测：防止形成循环连接
+    if (detectCycle(connections, sourceId, targetId)) {
+      console.warn('⚠️ 检测到环路，无法创建连接');
+      alert('无法创建连接：此连接会形成循环依赖');
+      return;
+    }
+
     // 创建连接
     const newConnection: Connection = {
       id: Date.now().toString(),
       sourceId,
       targetId
     };
-    setConnections(prev => [...prev, newConnection]);
 
-    // 更新节点的 inputIds 和 outputIds
-    setNodes(prev => prev.map(n => {
-      if (n.id === sourceId) {
-        // 源节点：更新 outputIds
-        return { ...n, outputIds: [...n.outputIds, targetId] };
-      } else if (n.id === targetId) {
-        // 目标节点：更新 inputIds
-        return { ...n, inputIds: [...n.inputIds, sourceId] };
-      }
-      return n;
-    }));
+    // 🔄 同时更新 connections 和 nodes，确保状态同步
+    let updatedNodes: NodeData[] = [];
+    flushSync(() => {
+      // 第一步：更新 connections
+      setConnections(prev => [...prev, newConnection]);
 
-    // 如果目标节点是视频节点，创建或更新素材弹窗
-    const targetNode = nodes.find(n => n.id === targetId);
-    console.log('🔗 连接完成 - 目标节点:', targetNode?.type, '目标ID:', targetId);
+      // 第二步：更新 nodes 的 inputIds、outputIds 和 version
+      setNodes(prev => {
+        updatedNodes = prev.map(n => {
+          if (n.id === sourceId) {
+            // 源节点：更新 outputIds 和 version
+            return {
+              ...n,
+              outputIds: [...n.outputIds, targetId],
+              version: (n.version || 0) + 1 // 递增版本号
+            };
+          } else if (n.id === targetId) {
+            // 目标节点：更新 inputIds 和 version
+            return {
+              ...n,
+              inputIds: [...n.inputIds, sourceId],
+              version: (n.version || 0) + 1 // 递增版本号
+            };
+          }
+          return n;
+        });
+        return updatedNodes;
+      });
+    });
 
-    if (targetNode && targetNode.type === NodeType.VIDEO) {
-      const sourceNode = nodes.find(n => n.id === sourceId);
-      console.log('📹 视频节点连接 - 源节点:', sourceNode?.type, '源ID:', sourceId);
+    // 🎨 在状态全部更新后，强制重绘连接线（使用双重RAF确保DOM已更新）
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        forceRedrawConnections();
+      });
+    });
 
-      // 获取源节点的图片URL
-      let imageUrls: string[] = [];
-      if (sourceNode?.content?.uploadedUrls && Array.isArray(sourceNode.content.uploadedUrls)) {
-        // 上传节点：有多个URL
-        imageUrls = sourceNode.content.uploadedUrls;
-        console.log('📤 来自上传节点，图片数量:', imageUrls.length);
-      } else if (sourceNode?.content?.upscaledImages && Array.isArray(sourceNode.content.upscaledImages)) {
-        // 超分节点：有多个超分后的图片
-        imageUrls = sourceNode.content.upscaledImages;
-        console.log('🔍 来自超分节点，图片数量:', imageUrls.length);
-      } else if (sourceNode?.content?.croppedImages && Array.isArray(sourceNode.content.croppedImages)) {
-        // 图片编辑节点：有多个裁切后的图片
-        imageUrls = sourceNode.content.croppedImages;
-        console.log('✂️ 来自编辑节点，图片数量:', imageUrls.length);
-      } else if (sourceNode?.content?.image) {
-        // 单张图片节点（角色、场景、溶图、导演、分镜）
-        imageUrls = [sourceNode.content.image];
-        console.log('🖼️ 来自单图节点，图片URL存在:', !!sourceNode.content.image);
-      }
+    // ⏰ 延迟到下一个事件循环，确保节点状态更新完成后再创建素材弹窗
+    setTimeout(() => {
+      // ✅ 使用最新的节点状态（从 updatedNodes 或重新读取）
+      setNodes(currentNodes => {
+        // 如果目标节点是视频节点，创建或更新素材弹窗
+        const targetNode = currentNodes.find(n => n.id === targetId);
+        console.log('🔗 连接完成 - 目标节点:', targetNode?.type, '目标ID:', targetId);
 
-      console.log('📊 总共获取到图片数量:', imageUrls.length);
+        if (targetNode && targetNode.type === NodeType.VIDEO) {
+          const sourceNode = currentNodes.find(n => n.id === sourceId);
+          console.log('📹 视频节点连接 - 源节点:', sourceNode?.type, '源ID:', sourceId);
 
-      if (imageUrls.length > 0) {
-        setMaterialPanels(prev => {
-          const newMap = new Map(prev);
-          const existing = newMap.get(targetId);
-
-          if (existing) {
-            // 素材弹窗已存在，追加新图片
-            const existingUrls = existing.materials.map(m => m.url);
-            const newImages = imageUrls.filter(url => !existingUrls.includes(url));
-            const nextOrder = existing.materials.length;
-
-            const newMaterials: MaterialItem[] = newImages.map((url, idx) => ({
-              id: `material-${Date.now()}-${idx}`,
-              url,
-              selected: false,
-              order: nextOrder + idx
-            }));
-
-            console.log('➕ 素材弹窗已存在，追加图片:', newImages.length);
-
-            newMap.set(targetId, {
-              ...existing,
-              materials: [...existing.materials, ...newMaterials]
-            });
-          } else {
-            // 创建新素材弹窗
-            const videoNodePos = targetNode.position;
-            const panelId = `panel-${targetId}-${Date.now()}`;
-
-            const materials: MaterialItem[] = imageUrls.map((url, idx) => ({
-              id: `material-${Date.now()}-${idx}`,
-              url,
-              selected: false,
-              order: idx
-            }));
-
-            console.log('✨ 创建新素材弹窗 - 位置:', videoNodePos, '素材数量:', materials.length);
-
-            newMap.set(targetId, {
-              id: panelId,
-              videoNodeId: targetId,
-              position: { x: videoNodePos.x + 400, y: videoNodePos.y },
-              size: { width: 350, height: 400 },
-              materials
-            });
+          // 获取源节点的图片URL
+          let imageUrls: string[] = [];
+          if (sourceNode?.content?.uploadedUrls && Array.isArray(sourceNode.content.uploadedUrls)) {
+            // 上传节点：有多个URL
+            imageUrls = sourceNode.content.uploadedUrls;
+            console.log('📤 来自上传节点，图片数量:', imageUrls.length);
+          } else if (sourceNode?.content?.upscaledImages && Array.isArray(sourceNode.content.upscaledImages)) {
+            // 超分节点：有多个超分后的图片
+            imageUrls = sourceNode.content.upscaledImages;
+            console.log('🔍 来自超分节点，图片数量:', imageUrls.length);
+          } else if (sourceNode?.content?.croppedImages && Array.isArray(sourceNode.content.croppedImages)) {
+            // 图片编辑节点：有多个裁切后的图片
+            imageUrls = sourceNode.content.croppedImages;
+            console.log('✂️ 来自编辑节点，图片数量:', imageUrls.length);
+          } else if (sourceNode?.content?.outputImage) {
+            // 🆕 细节重绘节点：输出图片（outputImage）
+            imageUrls = [sourceNode.content.outputImage];
+            console.log('🖌️ 来自细节重绘节点，输出图片URL存在:', !!sourceNode.content.outputImage);
+          } else if (sourceNode?.content?.image) {
+            // 单张图片节点（角色、场景、溶图、导演、分镜）
+            imageUrls = [sourceNode.content.image];
+            console.log('🖼️ 来自单图节点，图片URL存在:', !!sourceNode.content.image);
           }
 
-          console.log('🗺️ 素材弹窗总数:', newMap.size);
-          return newMap;
-        });
-      } else {
-        console.warn('⚠️ 未获取到图片URL，无法创建素材弹窗');
-      }
+          console.log('📊 总共获取到图片数量:', imageUrls.length);
+
+          if (imageUrls.length > 0) {
+            setMaterialPanels(prev => {
+              const newMap = new Map(prev);
+              const existing = newMap.get(targetId);
+
+              if (existing) {
+                // 素材弹窗已存在，追加新图片
+                const existingUrls = existing.materials.map(m => m.url);
+                const newImages = imageUrls.filter(url => !existingUrls.includes(url));
+                const nextOrder = existing.materials.length;
+
+                const newMaterials: MaterialItem[] = newImages.map((url, idx) => ({
+                  id: `material-${Date.now()}-${idx}`,
+                  url,
+                  selected: false,
+                  order: nextOrder + idx
+                }));
+
+                console.log('➕ 素材弹窗已存在，追加图片:', newImages.length);
+
+                newMap.set(targetId, {
+                  ...existing,
+                  materials: [...existing.materials, ...newMaterials]
+                });
+              } else {
+                // 创建新素材弹窗
+                const videoNodePos = targetNode.position;
+                const panelId = `panel-${targetId}-${Date.now()}`;
+
+                const materials: MaterialItem[] = imageUrls.map((url, idx) => ({
+                  id: `material-${Date.now()}-${idx}`,
+                  url,
+                  selected: false,
+                  order: idx
+                }));
+
+                console.log('✨ 创建新素材弹窗 - 位置:', videoNodePos, '素材数量:', materials.length);
+
+                newMap.set(targetId, {
+                  id: panelId,
+                  videoNodeId: targetId,
+                  position: { x: videoNodePos.x + 400, y: videoNodePos.y },
+                  size: { width: 350, height: 400 },
+                  materials
+                });
+              }
+
+              console.log('🗺️ 素材弹窗总数:', newMap.size);
+              return newMap;
+            });
+          } else {
+            console.warn('⚠️ 未获取到图片URL，无法创建素材弹窗');
+          }
+        } else if (targetNode && targetNode.type === NodeType.DETAIL_REFINE) {
+          // 🎨 细节重绘节点连接：自动传递上游图片到inputImage
+          const sourceNode = currentNodes.find(n => n.id === sourceId);
+          console.log('🖌️ 细节重绘节点连接 - 源节点:', sourceNode?.type, '源ID:', sourceId);
+
+          // 🔧 获取源节点的图片（支持多种数据源）
+          let inputImageUrl: string | null = null;
+
+          if (sourceNode?.content?.uploadedUrls && Array.isArray(sourceNode.content.uploadedUrls) && sourceNode.content.uploadedUrls.length > 0) {
+            // 上传下载节点：取第一张图片
+            inputImageUrl = sourceNode.content.uploadedUrls[0];
+            console.log('📤 来自上传下载节点，使用第一张图片');
+          } else if (sourceNode?.content?.upscaledImages && Array.isArray(sourceNode.content.upscaledImages) && sourceNode.content.upscaledImages.length > 0) {
+            // 超分节点：取第一张图片
+            inputImageUrl = sourceNode.content.upscaledImages[0];
+            console.log('🔍 来自超分节点，使用第一张图片');
+          } else if (sourceNode?.content?.croppedImages && Array.isArray(sourceNode.content.croppedImages) && sourceNode.content.croppedImages.length > 0) {
+            // 图片编辑节点：取第一张图片
+            inputImageUrl = sourceNode.content.croppedImages[0];
+            console.log('✂️ 来自图片编辑节点，使用第一张图片');
+          } else if (sourceNode?.content?.outputImage) {
+            // 细节重绘节点：使用输出图片
+            inputImageUrl = sourceNode.content.outputImage;
+            console.log('🖌️ 来自细节重绘节点，使用输出图片');
+          } else if (sourceNode?.content?.image) {
+            // 单图节点
+            inputImageUrl = sourceNode.content.image;
+            console.log('🖼️ 来自单图节点');
+          }
+
+          if (inputImageUrl) {
+            // 更新细节重绘节点的inputImage
+            return currentNodes.map(n => {
+              if (n.id === targetId) {
+                console.log('✅ 设置细节重绘节点的inputImage:', inputImageUrl!.substring(0, 50) + '...');
+                return {
+                  ...n,
+                  content: {
+                    ...n.content,
+                    inputImage: inputImageUrl
+                  }
+                };
+              }
+              return n;
+            });
+          } else {
+            console.warn('⚠️ 源节点没有图片，无法传递到细节重绘节点');
+          }
+        }
+
+        return currentNodes; // 返回当前节点状态，不再修改
+      });
+
+      // 📝 手动保存历史记录
+      setTimeout(() => saveHistory(), 100);
+    }, 50); // 增加延迟到50ms，确保状态完全更新
+  };
+
+  // v3.6.0 处理带 imageIndex 的连接创建（上传下载节点多输出选择）
+  const handleConnectWithImageIndex = (sourceId: string, targetId: string, imageIndex: number) => {
+    // 🛡️ 环路检测：防止形成循环连接
+    if (detectCycle(connections, sourceId, targetId)) {
+      console.warn('⚠️ 检测到环路，无法创建连接');
+      alert('无法创建连接：此连接会形成循环依赖');
+      return;
     }
+
+    // 创建带 imageIndex 的连接
+    const newConnection: Connection = {
+      id: Date.now().toString(),
+      sourceId,
+      targetId,
+      imageIndex // v3.6.0 新增字段
+    };
+
+    console.log('✅ 创建多输出连接:', sourceId, '->', targetId, 'imageIndex:', imageIndex);
+
+    // 🔄 同时更新 connections 和 nodes，确保状态同步
+    let updatedNodes: NodeData[] = [];
+    flushSync(() => {
+      // 第一步：更新 connections
+      setConnections(prev => [...prev, newConnection]);
+
+      // 第二步：更新 nodes 的 inputIds、outputIds 和 version
+      setNodes(prev => {
+        updatedNodes = prev.map(n => {
+          if (n.id === sourceId) {
+            // 源节点：更新 outputIds 和 version
+            return {
+              ...n,
+              outputIds: [...n.outputIds, targetId],
+              version: (n.version || 0) + 1 // 递增版本号
+            };
+          } else if (n.id === targetId) {
+            // 目标节点：更新 inputIds 和 version
+            return {
+              ...n,
+              inputIds: [...n.inputIds, sourceId],
+              version: (n.version || 0) + 1 // 递增版本号
+            };
+          }
+          return n;
+        });
+        return updatedNodes;
+      });
+    });
+
+    // 🎨 在状态全部更新后，强制重绘连接线
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        forceRedrawConnections();
+      });
+    });
+
+    // ⏰ 延迟到下一个事件循环，处理数据传递
+    setTimeout(() => {
+      setNodes(currentNodes => {
+        const targetNode = currentNodes.find(n => n.id === targetId);
+        const sourceNode = currentNodes.find(n => n.id === sourceId);
+
+        if (targetNode && sourceNode && sourceNode.type === NodeType.UPLOAD) {
+          // 从上传下载节点获取指定索引的图片
+          // 🔧 修复：上传下载节点使用 uploadedUrls 字段，不是 outputImages 或 images
+          const sourceImages = sourceNode.content.uploadedUrls || sourceNode.content.outputImages || sourceNode.content.images || [];
+          const selectedImage = sourceImages[imageIndex];
+
+          if (selectedImage) {
+            console.log(`📸 传递第 ${imageIndex + 1} 张图片到目标节点`);
+
+            // 根据目标节点类型传递数据
+            if (targetNode.type === NodeType.VIDEO) {
+              // 视频节点：创建或更新素材弹窗
+              setMaterialPanels(prev => {
+                const newMap = new Map(prev);
+                const existing = newMap.get(targetId);
+
+                if (existing) {
+                  // 追加图片
+                  const existingUrls = existing.materials.map(m => m.url);
+                  if (!existingUrls.includes(selectedImage)) {
+                    const nextOrder = existing.materials.length;
+                    const newMaterial: MaterialItem = {
+                      id: `material-${Date.now()}`,
+                      url: selectedImage,
+                      selected: false,
+                      order: nextOrder
+                    };
+                    console.log(`➕ 向视频节点素材弹窗追加图片 #${imageIndex + 1}`);
+                    newMap.set(targetId, {
+                      ...existing,
+                      materials: [...existing.materials, newMaterial]
+                    });
+                  }
+                } else {
+                  // 创建新素材弹窗
+                  const panelId = `panel-${targetId}-${Date.now()}`;
+                  const material: MaterialItem = {
+                    id: `material-${Date.now()}`,
+                    url: selectedImage,
+                    selected: false,
+                    order: 0
+                  };
+                  console.log(`✨ 为视频节点创建素材弹窗，包含图片 #${imageIndex + 1}`);
+                  newMap.set(targetId, {
+                    id: panelId,
+                    videoNodeId: targetId,
+                    position: { x: targetNode.position.x * scale + pan.x + 400, y: targetNode.position.y * scale + pan.y },
+                    size: { width: 350, height: 400 },
+                    materials: [material]
+                  });
+                }
+                return newMap;
+              });
+            } else if (targetNode.type === NodeType.DETAIL_REFINE) {
+              // 🎨 细节重绘节点：传递到 inputImage 字段
+              updateNodeContent(targetId, {
+                inputImage: selectedImage
+              });
+              console.log(`✅ 向细节重绘节点传递图片 #${imageIndex + 1} 到 inputImage`);
+            } else {
+              // 其他节点：传递单张图片（数组形式，但只有一个元素）
+              updateNodeContent(targetId, {
+                images: [selectedImage]
+              });
+              console.log(`✅ 向节点传递图片 #${imageIndex + 1}`);
+            }
+          } else {
+            console.error(`❌ 无法获取图片，imageIndex: ${imageIndex}, 可用图片数量: ${sourceImages.length}`);
+          }
+        }
+
+        return currentNodes;
+      });
+
+      // 📝 手动保存历史记录
+      setTimeout(() => saveHistory(), 100);
+    }, 50);
   };
 
   // 开始连线
   const startConnection = (nodeId: string, position: { x: number; y: number }) => {
+    console.log('🟢 开始连线 from:', nodeId, 'position:', position);
+    const connectionData = { nodeId, position };
     setIsConnecting(true);
-    setConnectingFrom({ nodeId, position });
+    setConnectingFrom(connectionData);
+    connectingFromRef.current = connectionData; // 同步保存到 ref
     setConnectionMousePos(position);
   };
 
   // 结束连线
-  const endConnection = (targetNodeId?: string) => {
-    if (isConnecting && connectingFrom && targetNodeId && targetNodeId !== connectingFrom.nodeId) {
-      // 检查是否已存在连接
-      const existingConnection = connections.find(
-        c => c.sourceId === connectingFrom.nodeId && c.targetId === targetNodeId
-      );
-      if (!existingConnection) {
-        handleConnect(connectingFrom.nodeId, targetNodeId);
+  const endConnection = async (targetNodeId?: string) => {
+    // 使用 ref 获取最新的连接状态，避免闭包问题
+    const currentConnectingFrom = connectingFromRef.current;
+
+    console.log('🔵 尝试结束连线 to:', targetNodeId, 'connectingFromRef:', currentConnectingFrom);
+
+    if (currentConnectingFrom && targetNodeId && targetNodeId !== currentConnectingFrom.nodeId) {
+      const sourceId = currentConnectingFrom.nodeId;
+
+      // 🆕 检查源是否是展开面板
+      const isExpandPanel = sourceId.startsWith('expand-panel-');
+
+      if (isExpandPanel) {
+        // 展开面板连接到节点
+        console.log('📌 展开面板连接到节点:', sourceId, '->', targetNodeId);
+
+        // 记录连接关系（用于绘制连接线）
+        setExpandPanelConnections(prev => {
+          // 去重
+          const exists = prev.find(conn =>
+            conn.expandPanelId === sourceId && conn.targetNodeId === targetNodeId
+          );
+          if (exists) return prev;
+
+          return [...prev, {
+            expandPanelId: sourceId,
+            targetNodeId: targetNodeId
+          }];
+        });
+
+        // 获取展开面板数据
+        const expandPanel = expandPanels.get(sourceId);
+        const targetNode = nodes.find(n => n.id === targetNodeId);
+
+        if (expandPanel && targetNode) {
+          // ✅ 直接传递整张宫格图，不裁切
+          const fullGridImage = expandPanel.imageUrl;
+
+          console.log(`✅ 从展开面板传递完整宫格图到节点，图片大小: ${fullGridImage.length} 字符`);
+
+          // 根据目标节点类型处理
+          if (targetNode.type === NodeType.VIDEO) {
+            // 连接到视频节点：创建或更新素材弹窗
+            setMaterialPanels(prev => {
+              const newMap = new Map(prev);
+              const existing = newMap.get(targetNodeId);
+
+              if (existing) {
+                // 追加图片
+                const existingUrls = existing.materials.map(m => m.url);
+                if (!existingUrls.includes(fullGridImage)) {
+                  const nextOrder = existing.materials.length;
+
+                  const newMaterial: MaterialItem = {
+                    id: `material-${Date.now()}`,
+                    url: fullGridImage,
+                    selected: false,
+                    order: nextOrder
+                  };
+
+                  console.log(`➕ 向视频节点素材弹窗追加宫格图`);
+
+                  newMap.set(targetNodeId, {
+                    ...existing,
+                    materials: [...existing.materials, newMaterial]
+                  });
+                }
+              } else {
+                // 创建新素材弹窗
+                const panelId = `panel-${targetNodeId}-${Date.now()}`;
+                const material: MaterialItem = {
+                  id: `material-${Date.now()}`,
+                  url: fullGridImage,
+                  selected: false,
+                  order: 0
+                };
+
+                console.log(`✨ 为视频节点创建素材弹窗，包含宫格图`);
+
+                newMap.set(targetNodeId, {
+                  id: panelId,
+                  videoNodeId: targetNodeId,
+                  position: { x: targetNode.position.x * scale + pan.x + 400, y: targetNode.position.y * scale + pan.y },
+                  size: { width: 350, height: 400 },
+                  materials: [material]
+                });
+              }
+
+              return newMap;
+            });
+          } else if (targetNode.type === NodeType.IMAGE_EDIT) {
+            // 连接到编辑节点：直接传递完整宫格图
+            updateNodeContent(targetNodeId, {
+              image: fullGridImage
+            });
+            console.log(`✅ 向编辑节点传递完整宫格图`);
+          } else {
+            // 其他节点：传递完整宫格图
+            updateNodeContent(targetNodeId, {
+              image: fullGridImage
+            });
+            console.log(`✅ 向节点传递完整宫格图`);
+          }
+        }
+
+        // 清空连接状态
+        setIsConnecting(false);
+        setConnectingFrom(null);
+        connectingFromRef.current = null;
+      } else {
+        // 普通节点之间的连接
+        const sourceNode = nodes.find(n => n.id === sourceId);
+        const targetNode = nodes.find(n => n.id === targetNodeId);
+
+        // v3.6.0 检测源节点是否为上传下载节点
+        if (sourceNode && sourceNode.type === NodeType.UPLOAD) {
+          // 上传下载节点：显示图片选择菜单
+          // 🔧 修复：上传下载节点使用 uploadedUrls 字段，不是 outputImages 或 images
+          const sourceImages = sourceNode.content.uploadedUrls || sourceNode.content.outputImages || sourceNode.content.images || [];
+
+          if (sourceImages.length > 0) {
+            console.log('📸 上传下载节点多输出选择，图片数量:', sourceImages.length);
+
+            // 计算目标节点的输入连接点位置（屏幕坐标）
+            const targetPos = {
+              x: targetNode!.position.x * scale + pan.x,
+              y: targetNode!.position.y * scale + pan.y + 60 // 节点中心偏移
+            };
+
+            // 显示图片选择菜单
+            setImageSelectionMenu({
+              visible: true,
+              sourceNodeId: sourceId,
+              targetNodeId: targetNodeId,
+              images: sourceImages,
+              position: targetPos
+            });
+
+            // 不清空连接状态，等待用户选择图片
+            return;
+          } else {
+            console.log('⚠️ 上传下载节点没有图片，无法创建多输出连接');
+            // 清空连接状态
+            setIsConnecting(false);
+            setConnectingFrom(null);
+            connectingFromRef.current = null;
+            return;
+          }
+        }
+
+        // 普通节点：直接创建连接
+        const existingConnection = connections.find(
+          c => c.sourceId === sourceId && c.targetId === targetNodeId
+        );
+        if (!existingConnection) {
+          console.log('✅ 创建连接:', sourceId, '->', targetNodeId);
+          handleConnect(sourceId, targetNodeId);
+        } else {
+          console.log('⚠️ 连接已存在');
+        }
+        // 成功创建连接后清空状态
+        setIsConnecting(false);
+        setConnectingFrom(null);
+        connectingFromRef.current = null;
       }
+    } else if (!targetNodeId) {
+      // 只有在没有目标节点时（取消连线）才清空状态
+      console.log('❌ 取消连线');
+      setIsConnecting(false);
+      setConnectingFrom(null);
+      connectingFromRef.current = null;
+    } else {
+      console.log('❌ 连接条件不满足:', {
+        hasConnectingFrom: !!currentConnectingFrom,
+        targetNodeId,
+        sameNode: targetNodeId === currentConnectingFrom?.nodeId
+      });
     }
-    setIsConnecting(false);
-    setConnectingFrom(null);
   };
 
   const onWheel = (e: React.WheelEvent) => {
@@ -584,8 +1623,13 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
 
   const handleMouseDown = (e: React.MouseEvent) => {
     const target = e.target as HTMLElement;
-    // 检查是否点击在画布空白处(不是节点、不是按钮、不是缩略图容器)
-    const isCanvas = !target.closest('[data-node-id]') && !target.closest('button') && !target.closest('[data-preview-container]');
+    // 检查是否点击在画布空白处(不是节点、不是按钮、不是缩略图容器、不是输入框、不是下拉框)
+    const isCanvas = !target.closest('[data-node-id]') &&
+                     !target.closest('button') &&
+                     !target.closest('[data-preview-container]') &&
+                     !target.closest('input') &&
+                     !target.closest('select') &&
+                     !target.closest('textarea');
 
     // 中键拖拽:移动画布
     if (e.button === 1) {
@@ -623,19 +1667,9 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
     if (isConnecting) {
       const rect = canvasRef.current?.getBoundingClientRect();
       if (rect) {
-        // 考虑 origin-center 的影响：缩放围绕中心点进行
-        const centerX = rect.width / 2;
-        const centerY = rect.height / 2;
-
-        // 鼠标相对于容器的位置
-        const mouseX = e.clientX - rect.left;
-        const mouseY = e.clientY - rect.top;
-
-        // 转换为画布坐标（考虑中心缩放）
-        setConnectionMousePos({
-          x: (mouseX - centerX - pan.x) / scale + centerX,
-          y: (mouseY - centerY - pan.y) / scale + centerY
-        });
+        // 🔧 使用封装的坐标转换函数
+        const canvasPos = screenToCanvas(e.clientX, e.clientY, rect, pan, scale);
+        setConnectionMousePos(canvasPos);
       }
     }
     // 框选时更新选区终点
@@ -650,13 +1684,35 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
     }
   };
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (e: React.MouseEvent) => {
     setIsPanning(false);
     setIsMiddleDragging(false); // 重置中键拖拽状态
 
-    // 如果正在连线但没有找到目标节点，取消连线
+    // 如果正在连线，检查是否点击了画布空白处（不是节点或连接点）
     if (isConnecting) {
-      endConnection();
+      const target = e.target as HTMLElement;
+      const isCanvasOrSvg = target.classList.contains('canvas-grid') ||
+                            target.tagName === 'svg' ||
+                            target.tagName === 'SVG' ||
+                            target.closest('.canvas-grid') !== null;
+
+      console.log('🖱️ Workspace handleMouseUp:', {
+        isConnecting,
+        isCanvasOrSvg,
+        targetTag: target.tagName,
+        targetClass: target.className
+      });
+
+      // 只有点击画布空白处才取消连线，给连接点事件足够的执行时间
+      if (isCanvasOrSvg) {
+        console.log('⏱️ 将在50ms后取消连线');
+        setTimeout(() => {
+          if (isConnecting) {
+            console.log('⏰ 50ms后取消连线');
+            endConnection();
+          }
+        }, 50); // 增加延迟到 50ms
+      }
     }
 
     // 框选结束，计算选中的节点
@@ -745,13 +1801,54 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
   }, [contextMenu]);
 
   const exportWorkflow = () => {
-    const data = JSON.stringify({ nodes, connections }, null, 2);
+    // 将 materialPanels Map 转换为数组以便序列化
+    const materialPanelsArray = Array.from(materialPanels.entries()).map(([key, value]) => ({
+      key,
+      value
+    }));
+
+    // 将 expandPanels Map 转换为数组以便序列化（分镜展开面板）
+    const expandPanelsArray = Array.from(expandPanels.entries()).map(([key, value]) => ({
+      key,
+      value
+    }));
+
+    // 🆕 从 localStorage 读取 StoryboardChatWindow 的数据
+    const storyboardChatData = {
+      scriptText: localStorage.getItem('storyboard_scriptText'),
+      visualStyle: localStorage.getItem('storyboard_visualStyle'),
+      targetMedium: localStorage.getItem('storyboard_targetMedium'),
+      aspectRatio: localStorage.getItem('storyboard_aspectRatio'),
+      beatBreakdown: localStorage.getItem('storyboard_beatBreakdown'),
+      beatBoardPrompt: localStorage.getItem('storyboard_beatBoardPrompt'),
+      sequenceBoardPrompt: localStorage.getItem('storyboard_sequenceBoardPrompt'),
+      motionPromptResult: localStorage.getItem('storyboard_motionPromptResult'),
+    };
+
+    const exportData = {
+      nodes,  // ✅ 包含所有节点数据（含AI分镜生成的内容）
+      connections,  // ✅ 节点间的连接
+      materialPanels: materialPanelsArray,  // ✅ 视频生成素材库
+      expandPanels: expandPanelsArray,  // ✅ 分镜展开面板
+      expandPanelConnections,  // ✅ 展开面板的连接关系
+      storyboardChatData  // 🆕 AI分镜对话窗口的数据
+    };
+
+    const data = JSON.stringify(exportData, null, 2);
     const blob = new Blob([data], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `star-workflow-${Date.now()}.json`;
     a.click();
+
+    console.log('✅ 工作流已导出，包含：');
+    console.log('  - 节点数量:', nodes.length);
+    console.log('  - 连接数量:', connections.length);
+    console.log('  - 素材库数量:', materialPanelsArray.length);
+    console.log('  - 分镜展开面板数量:', expandPanelsArray.length);
+    console.log('  - 展开面板连接数量:', expandPanelConnections.length);
+    console.log('  - AI分镜对话窗口数据:', storyboardChatData.scriptText ? '已保存' : '无');
   };
 
   const importWorkflow = () => {
@@ -769,7 +1866,81 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
           if (data.nodes && data.connections) {
             setNodes(data.nodes);
             setConnections(data.connections);
-            alert('工作流导入成功');
+
+            // 恢复素材弹窗数据（如果存在）
+            if (data.materialPanels && Array.isArray(data.materialPanels)) {
+              const restoredMaterialPanels = new Map<string, MaterialPanelData>(
+                data.materialPanels.map((item: { key: string; value: MaterialPanelData }) => [item.key, item.value])
+              );
+              setMaterialPanels(restoredMaterialPanels);
+              console.log('✅ 已恢复素材库数据，数量:', restoredMaterialPanels.size);
+            }
+
+            // 恢复分镜展开面板数据（如果存在）
+            if (data.expandPanels && Array.isArray(data.expandPanels)) {
+              const restoredExpandPanels = new Map<string, StoryboardExpandPanelType>(
+                data.expandPanels.map((item: { key: string; value: StoryboardExpandPanelType }) => [item.key, item.value])
+              );
+              setExpandPanels(restoredExpandPanels);
+              console.log('✅ 已恢复分镜展开面板数据，数量:', restoredExpandPanels.size);
+            }
+
+            // 恢复展开面板连接关系（如果存在）
+            if (data.expandPanelConnections && Array.isArray(data.expandPanelConnections)) {
+              setExpandPanelConnections(data.expandPanelConnections);
+              console.log('✅ 已恢复展开面板连接关系，数量:', data.expandPanelConnections.length);
+            }
+
+            // 🆕 恢复 StoryboardChatWindow 的数据（如果存在）
+            if (data.storyboardChatData) {
+              const chatData = data.storyboardChatData;
+              let restoredCount = 0;
+
+              if (chatData.scriptText) {
+                localStorage.setItem('storyboard_scriptText', chatData.scriptText);
+                restoredCount++;
+              }
+              if (chatData.visualStyle) {
+                localStorage.setItem('storyboard_visualStyle', chatData.visualStyle);
+                restoredCount++;
+              }
+              if (chatData.targetMedium) {
+                localStorage.setItem('storyboard_targetMedium', chatData.targetMedium);
+                restoredCount++;
+              }
+              if (chatData.aspectRatio) {
+                localStorage.setItem('storyboard_aspectRatio', chatData.aspectRatio);
+                restoredCount++;
+              }
+              if (chatData.beatBreakdown) {
+                localStorage.setItem('storyboard_beatBreakdown', chatData.beatBreakdown);
+                restoredCount++;
+              }
+              if (chatData.beatBoardPrompt) {
+                localStorage.setItem('storyboard_beatBoardPrompt', chatData.beatBoardPrompt);
+                restoredCount++;
+              }
+              if (chatData.sequenceBoardPrompt) {
+                localStorage.setItem('storyboard_sequenceBoardPrompt', chatData.sequenceBoardPrompt);
+                restoredCount++;
+              }
+              if (chatData.motionPromptResult) {
+                localStorage.setItem('storyboard_motionPromptResult', chatData.motionPromptResult);
+                restoredCount++;
+              }
+
+              console.log('✅ 已恢复AI分镜对话窗口数据，字段数量:', restoredCount);
+            }
+
+            console.log('✅ 工作流导入成功！');
+            console.log('  - 节点数量:', data.nodes.length);
+            console.log('  - 连接数量:', data.connections.length);
+            console.log('  - 素材库数量:', data.materialPanels?.length || 0);
+            console.log('  - 分镜展开面板数量:', data.expandPanels?.length || 0);
+            console.log('  - 展开面板连接数量:', data.expandPanelConnections?.length || 0);
+            console.log('  - AI分镜对话窗口数据:', data.storyboardChatData ? '已恢复' : '无');
+
+            alert('工作流导入成功！所有数据已恢复。');
           } else {
             alert('文件格式错误：缺少 nodes 或 connections 字段');
           }
@@ -870,8 +2041,11 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})` 
           }}
         >
-          {/* SVG for connections */}
-          <svg className="absolute inset-0 w-[10000px] h-[10000px] -translate-x-1/2 -translate-y-1/2">
+          {/* SVG for connections - 使用 svgRenderKey 强制连接线立即重绘 */}
+          <svg
+            key={`svg-redraw-${svgRenderKey}`}
+            className="absolute inset-0 w-[30000px] h-[30000px] -translate-x-1/2 -translate-y-1/2"
+          >
             <defs>
               <linearGradient id="grad-line" x1="0%" y1="0%" x2="100%" y2="0%">
                 <stop offset="0%" stopColor="#3b82f6" stopOpacity="0.4" />
@@ -889,12 +2063,16 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
               const sourceHeight = source.size?.height || 200;
               const targetHeight = target.size?.height || 200;
 
-              const x1 = source.position.x + sourceWidth + 5000;
-              const y1 = source.position.y + (sourceHeight / 2) + 5000;
-              const x2 = target.position.x + 5000;
-              const y2 = target.position.y + (targetHeight / 2) + 5000;
+              const x1 = source.position.x + sourceWidth + 15000;
+              const y1 = source.position.y + (sourceHeight / 2) + 15000;
+              const x2 = target.position.x + 15000;
+              const y2 = target.position.y + (targetHeight / 2) + 15000;
 
               const dx = Math.abs(x2 - x1) / 1.5;
+
+              // v3.6.0 计算连接线中点位置（用于显示标签）
+              const midX = (x1 + x2) / 2;
+              const midY = (y1 + y2) / 2;
 
               return (
                 <g key={conn.id}>
@@ -920,6 +2098,64 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
                     style={{ pointerEvents: 'none' }}
                     className="animate-in fade-in duration-300"
                   />
+
+                  {/* v3.6.0 连接线标签（显示图片编号） */}
+                  {conn.imageIndex !== undefined && (
+                    <g transform={`translate(${midX}, ${midY})`}>
+                      {/* 背景矩形 */}
+                      <rect
+                        x="-20"
+                        y="-10"
+                        width="40"
+                        height="20"
+                        rx="10"
+                        fill="rgba(31, 41, 55, 0.9)"
+                        stroke="rgba(59, 130, 246, 1)"
+                        strokeWidth="1"
+                      />
+                      {/* 编号文本 */}
+                      <text
+                        x="0"
+                        y="5"
+                        textAnchor="middle"
+                        fontSize="12"
+                        fontWeight="bold"
+                        fill="rgb(96, 165, 250)"
+                        style={{ userSelect: 'none', pointerEvents: 'none' }}
+                      >
+                        #{conn.imageIndex + 1}
+                      </text>
+                    </g>
+                  )}
+
+                  {/* v3.6.0 旧版连接警告（上传下载节点但无imageIndex） */}
+                  {conn.imageIndex === undefined && source.type === NodeType.UPLOAD && (
+                    <g transform={`translate(${midX}, ${midY})`}>
+                      {/* 警告背景 */}
+                      <rect
+                        x="-35"
+                        y="-10"
+                        width="70"
+                        height="20"
+                        rx="10"
+                        fill="rgba(239, 68, 68, 0.9)"
+                        stroke="rgba(239, 68, 68, 1)"
+                        strokeWidth="1"
+                      />
+                      {/* 警告文本 */}
+                      <text
+                        x="0"
+                        y="5"
+                        textAnchor="middle"
+                        fontSize="10"
+                        fontWeight="bold"
+                        fill="white"
+                        style={{ userSelect: 'none', pointerEvents: 'none' }}
+                      >
+                        需重选
+                      </text>
+                    </g>
+                  )}
                 </g>
               );
             })}
@@ -927,7 +2163,7 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
             {/* 临时连线 */}
             {isConnecting && connectingFrom && (
               <path
-                d={`M ${connectingFrom.position.x + 5000} ${connectingFrom.position.y + 5000} L ${connectionMousePos.x + 5000} ${connectionMousePos.y + 5000}`}
+                d={`M ${connectingFrom.position.x + 15000} ${connectingFrom.position.y + 15000} L ${connectionMousePos.x + 15000} ${connectionMousePos.y + 15000}`}
                 stroke="#22d3ee"
                 strokeWidth="3"
                 fill="none"
@@ -944,10 +2180,10 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
               const videoWidth = videoNode.size?.width || 320;
               const videoHeight = videoNode.size?.height || 200;
 
-              const x1 = videoNode.position.x + videoWidth + 5000;
-              const y1 = videoNode.position.y + (videoHeight / 2) + 5000;
-              const x2 = panel.position.x + 5000;
-              const y2 = panel.position.y + (panel.size.height / 2) + 5000;
+              const x1 = videoNode.position.x + videoWidth + 15000;
+              const y1 = videoNode.position.y + (videoHeight / 2) + 15000;
+              const x2 = panel.position.x + 15000;
+              const y2 = panel.position.y + (panel.size.height / 2) + 15000;
 
               return (
                 <line
@@ -963,6 +2199,177 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
                   opacity="0.6"
                   className="pointer-events-none"
                 />
+              );
+            })}
+
+            {/* v3.0.5 分镜展开面板的紫色连接线 */}
+            {Array.from(expandPanels.values()).map(panel => {
+              // 如果面板有父面板ID，连接到父面板的格子
+              if (panel.parentPanelId) {
+                const parentPanel = expandPanels.get(panel.parentPanelId);
+                if (!parentPanel) return null;
+
+                // 计算父面板图片区域的位置和尺寸
+                const panelWidth = parentPanel.size.width;
+                const panelHeight = parentPanel.size.height;
+
+                // 面板内容区域（扣除标题栏40px + 内边距）
+                const contentTop = parentPanel.position.y + 40 + 12; // 标题40px + 上内边距12px
+                const contentLeft = parentPanel.position.x + 12; // 左内边距12px
+                const contentWidth = panelWidth - 24; // 扣除左右内边距
+                const contentHeight = panelHeight - 40 - 24; // 扣除标题和上下内边距
+
+                // 计算父面板的宫格尺寸
+                const gridCols = parentPanel.gridCount === 4 ? 2 : 3;
+                const gridRows = parentPanel.gridCount === 4 ? 2 : 3;
+                const cellWidth = contentWidth / gridCols;
+                const cellHeight = contentHeight / gridRows;
+
+                // 计算被点击格子的行列位置（sourceGridIndex是1-based）
+                const cellIndex = panel.sourceGridIndex - 1;
+                const row = Math.floor(cellIndex / gridCols);
+                const col = cellIndex % gridCols;
+
+                // 格子中心点坐标
+                const cellCenterX = contentLeft + (col + 0.5) * cellWidth;
+                const cellCenterY = contentTop + (row + 0.5) * cellHeight;
+
+                // 当前面板左侧中心点
+                const panelX = panel.position.x + 15000;
+                const panelY = panel.position.y + (panel.size.height / 2) + 15000;
+
+                // 父面板格子中心点
+                const sourceX = cellCenterX + 15000;
+                const sourceY = cellCenterY + 15000;
+
+                return (
+                  <line
+                    key={`expand-line-${panel.id}`}
+                    x1={sourceX}
+                    y1={sourceY}
+                    x2={panelX}
+                    y2={panelY}
+                    stroke="#a855f7"
+                    strokeWidth="2"
+                    strokeDasharray="5,5"
+                    fill="none"
+                    opacity="0.7"
+                    className="pointer-events-none"
+                  />
+                );
+              }
+
+              // 否则，连接到源节点的格子
+              const sourceNode = nodes.find(n => n.id === panel.sourceNodeId);
+              if (!sourceNode || sourceNode.type !== NodeType.STORYBOARD || !sourceNode.content.image) {
+                return null;
+              }
+
+              // 计算源节点图片区域的位置和尺寸
+              const nodeWidth = sourceNode.size?.width || 320;
+              const nodeHeight = sourceNode.size?.height || 200;
+
+              // 分镜图片显示区域（假设图片占据节点主体的大部分，扣除标题和内边距）
+              const imageTop = sourceNode.position.y + 60; // 标题 + 内边距
+              const imageLeft = sourceNode.position.x + 16; // 左内边距
+              const imageWidth = nodeWidth - 32; // 扣除左右内边距
+              const imageHeight = (imageWidth * 9) / 16; // 16:9 比例
+
+              // 计算 3×3 宫格中特定格子的中心位置
+              const gridCols = 3;
+              const gridRows = 3;
+              const cellWidth = imageWidth / gridCols;
+              const cellHeight = imageHeight / gridRows;
+
+              // sourceGridIndex 是 1-9，转换为 0-based row/col
+              const cellIndex = panel.sourceGridIndex - 1;
+              const row = Math.floor(cellIndex / gridCols);
+              const col = cellIndex % gridCols;
+
+              // 格子中心点坐标
+              const cellCenterX = imageLeft + (col + 0.5) * cellWidth;
+              const cellCenterY = imageTop + (row + 0.5) * cellHeight;
+
+              // 展开面板左侧中心点
+              const panelX = panel.position.x + 15000;
+              const panelY = panel.position.y + (panel.size.height / 2) + 15000;
+
+              // 源格子中心点（需要加偏移量）
+              const sourceX = cellCenterX + 15000;
+              const sourceY = cellCenterY + 15000;
+
+              return (
+                <line
+                  key={`expand-line-${panel.id}`}
+                  x1={sourceX}
+                  y1={sourceY}
+                  x2={panelX}
+                  y2={panelY}
+                  stroke="#a855f7"
+                  strokeWidth="2"
+                  strokeDasharray="5,5"
+                  fill="none"
+                  opacity="0.7"
+                  className="pointer-events-none"
+                />
+              );
+            })}
+
+            {/* v3.0.6 展开面板到节点的连接线 - 橙色实线 */}
+            {expandPanelConnections.map((conn, index) => {
+              const expandPanel = expandPanels.get(conn.expandPanelId);
+              const targetNode = nodes.find(n => n.id === conn.targetNodeId);
+
+              if (!expandPanel || !targetNode) return null;
+
+              // ✅ 展开面板和节点都使用画布逻辑坐标，直接计算连接点
+              // 展开面板右侧输出点
+              const panelX = expandPanel.position.x + expandPanel.size.width + 15000;
+              const panelY = expandPanel.position.y + (expandPanel.size.height / 2) + 15000;
+
+              // 目标节点左侧输入点
+              const targetHeight = targetNode.size?.height || 200;
+              const nodeX = targetNode.position.x + 15000;
+              const nodeY = targetNode.position.y + (targetHeight / 2) + 15000;
+
+              return (
+                <g key={`expand-to-node-${index}`}>
+                  {/* 可点击区域(更宽,方便右键) */}
+                  <line
+                    x1={panelX}
+                    y1={panelY}
+                    x2={nodeX}
+                    y2={nodeY}
+                    stroke="transparent"
+                    strokeWidth="20"
+                    fill="none"
+                    style={{ cursor: 'context-menu', pointerEvents: 'stroke' }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      // 删除这条展开面板连接并清空目标节点的输入内容
+                      setExpandPanelConnections(prev =>
+                        prev.filter((c, i) => i !== index)
+                      );
+                      // 清空目标节点的图片内容
+                      if (conn.targetNodeId) {
+                        updateNodeContent(conn.targetNodeId, { image: '' });
+                      }
+                    }}
+                  />
+                  {/* 实际显示的线 */}
+                  <line
+                    x1={panelX}
+                    y1={panelY}
+                    x2={nodeX}
+                    y2={nodeY}
+                    stroke="#fb923c"
+                    strokeWidth="2"
+                    fill="none"
+                    opacity="1.0"
+                    className="pointer-events-none"
+                  />
+                </g>
               );
             })}
           </svg>
@@ -981,6 +2388,7 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
               onStartConnection={(pos) => startConnection(node.id, pos)}
               onEndConnection={() => endConnection(node.id)}
               allNodes={nodes}
+              connections={connections} // ✨ 传递连接数据
               onConsumePoints={handleConsumePoints}
               onBatchAddNodes={handleBatchAddNodes}
               onContextMenu={handleNodeContextMenu}
@@ -989,6 +2397,8 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
               templates={templates}
               scale={scale}
               materialPanels={materialPanels}
+              onCreateExpandPanel={handleCreateExpandPanel}
+              onUpdateExpandPanelImage={handleUpdateExpandPanelImage}
             />
           ))}
 
@@ -1040,6 +2450,57 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
               }}
               scale={scale}
               offset={pan}
+            />
+          ))}
+
+          {/* v3.0.5 分镜展开面板 */}
+          {Array.from(expandPanels.values()).map(panel => (
+            <StoryboardExpandPanel
+              key={panel.id}
+              id={panel.id}
+              sourceNodeId={panel.sourceNodeId}
+              sourceGridIndex={panel.sourceGridIndex}
+              gridCount={panel.gridCount}
+              imageUrl={panel.imageUrl}
+              prompt={panel.prompt}
+              position={panel.position}
+              size={panel.size}
+              scale={scale}
+              offset={pan}
+              onUpdatePosition={(position) => {
+                setExpandPanels(prev => {
+                  const newMap = new Map(prev);
+                  const existing = newMap.get(panel.id);
+                  if (existing) {
+                    newMap.set(panel.id, { ...existing, position });
+                  }
+                  return newMap;
+                });
+              }}
+              onUpdateSize={(size) => {
+                setExpandPanels(prev => {
+                  const newMap = new Map(prev);
+                  const existing = newMap.get(panel.id);
+                  if (existing) {
+                    newMap.set(panel.id, { ...existing, size });
+                  }
+                  return newMap;
+                });
+              }}
+              onDelete={() => {
+                setExpandPanels(prev => {
+                  const newMap = new Map(prev);
+                  newMap.delete(panel.id);
+                  return newMap;
+                });
+              }}
+              onImageClick={setPreviewImage}
+              onGridCellClick={(cellIndex) => {
+                // v3.0.5 递归展开：右键展开面板的格子，继续展开
+                handleRecursiveExpandClick(panel.id, cellIndex);
+              }}
+              onStartConnection={(pos) => startConnection(panel.id, pos)}
+              onEndConnection={() => endConnection(panel.id)}
             />
           ))}
         </div>
@@ -1142,14 +2603,149 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
           <div
             className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[9999] flex items-center justify-center"
             onClick={() => setPreviewImage(null)}
+            onContextMenu={(e) => {
+              // 阻止冒泡到画布，避免触发画布的右键菜单
+              e.stopPropagation();
+            }}
           >
             <img
               src={previewImage}
               alt="Preview"
-              className="max-w-[90vw] max-h-[90vh] object-contain"
+              className="max-w-[90vw] max-h-[90vh] object-contain cursor-pointer"
               onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => {
+                // 允许浏览器默认右键菜单（图片另存为）
+                e.stopPropagation(); // 只阻止冒泡，不阻止默认行为
+              }}
             />
           </div>
+        )}
+
+        {/* v3.6.0 Image Selection Menu - 上传下载节点多输出选择 */}
+        {imageSelectionMenu && imageSelectionMenu.visible && (
+          <>
+            {/* 遮罩层 */}
+            <div
+              className="fixed inset-0 bg-transparent z-[9998]"
+              onClick={() => {
+                console.log('⏭️ 点击外部，使用第一张图片自动连接');
+
+                // 🔧 修复：点击外部不取消连接，而是使用第一张图片自动完成连接
+                if (imageSelectionMenu && imageSelectionMenu.images.length > 0) {
+                  handleConnectWithImageIndex(
+                    imageSelectionMenu.sourceNodeId,
+                    imageSelectionMenu.targetNodeId,
+                    0  // 默认使用第一张图片
+                  );
+                }
+
+                // 关闭菜单
+                setImageSelectionMenu(null);
+                setIsConnecting(false);
+                setConnectingFrom(null);
+                connectingFromRef.current = null;
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+            />
+
+            {/* 图片选择菜单 */}
+            <div
+              className="fixed z-[9999] bg-gray-900 border-2 border-gray-700 rounded-lg shadow-2xl p-3"
+              style={{
+                left: `${imageSelectionMenu.position.x}px`,
+                top: `${imageSelectionMenu.position.y}px`,
+                transform: 'translate(-50%, -50%)'
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* 标题 */}
+              <div className="text-xs font-bold text-gray-400 mb-2 px-1">
+                选择要传递的图片
+              </div>
+
+              {/* 提示信息 */}
+              <div className="text-[10px] text-gray-500 mb-2 px-1">
+                💡 点击图片选择 / 点击外部使用第一张
+              </div>
+
+              {/* 缩略图网格 */}
+              <div className="grid grid-cols-2 gap-2 max-w-[260px]">
+                {imageSelectionMenu.images.map((imageUrl, index) => (
+                  <div
+                    key={index}
+                    className="relative group cursor-pointer"
+                    onClick={() => {
+                      console.log(`✅ 用户选择图片 #${index + 1}`);
+                      // 创建带 imageIndex 的连接
+                      handleConnectWithImageIndex(
+                        imageSelectionMenu.sourceNodeId,
+                        imageSelectionMenu.targetNodeId,
+                        index
+                      );
+                      // 关闭菜单
+                      setImageSelectionMenu(null);
+                      // 清空连接状态
+                      setIsConnecting(false);
+                      setConnectingFrom(null);
+                      connectingFromRef.current = null;
+                    }}
+                  >
+                    {/* 缩略图 */}
+                    <div
+                      className="relative w-[120px] h-[120px] rounded-lg border-2 border-gray-600 overflow-hidden
+                                 hover:border-blue-500 hover:scale-105 transition-all duration-200 bg-gray-800"
+                    >
+                      <img
+                        src={imageUrl}
+                        alt={`Image ${index + 1}`}
+                        className="w-full h-full object-cover"
+                        onLoad={() => console.log(`✅ 图片 #${index + 1} 加载成功:`, imageUrl.substring(0, 50))}
+                        onError={(e) => {
+                          console.error(`❌ 图片 #${index + 1} 加载失败:`, imageUrl);
+                          // 显示错误提示
+                          e.currentTarget.style.display = 'none';
+                          const parent = e.currentTarget.parentElement;
+                          if (parent) {
+                            const errorDiv = document.createElement('div');
+                            errorDiv.className = 'absolute inset-0 flex items-center justify-center text-red-400 text-xs';
+                            errorDiv.textContent = '加载失败';
+                            parent.appendChild(errorDiv);
+                          }
+                        }}
+                      />
+
+                      {/* 编号标签 */}
+                      <div className="absolute top-1 left-1 bg-black/60 text-white text-[10px] font-bold px-1.5 py-0.5 rounded">
+                        #{index + 1}
+                      </div>
+                    </div>
+
+                    {/* 悬停提示 */}
+                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/50 rounded-lg">
+                      <div className="text-white text-xs font-bold">点击选择</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* 取消按钮 */}
+              <button
+                onClick={() => {
+                  console.log('❌ 取消图片选择');
+                  setImageSelectionMenu(null);
+                  setIsConnecting(false);
+                  setConnectingFrom(null);
+                  connectingFromRef.current = null;
+                }}
+                className="mt-3 w-full py-2 bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs font-bold rounded transition-colors"
+              >
+                取消
+              </button>
+            </div>
+          </>
         )}
 
         {/* Template Manager Modal */}
@@ -1267,6 +2863,92 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints }) 
                 <p className="text-[10px] text-gray-500 text-center">
                   共 {templates.length} 个模板 · 模板保存在浏览器本地存储
                 </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* v3.0.5 递归展开提示词编辑窗口 */}
+        {recursiveExpandState && (
+          <div
+            className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-sm"
+            onClick={() => setRecursiveExpandState(null)}
+          >
+            <div
+              className="w-[700px] bg-[#1a1a1a] border border-purple-500/50 rounded-2xl shadow-2xl p-6 flex flex-col max-h-[80vh]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-3 h-3 bg-purple-500 rounded-full animate-pulse"></div>
+                  <h3 className="text-lg font-black text-white uppercase tracking-wider">
+                    递归展开 - 第{recursiveExpandState.cellIndex}格
+                  </h3>
+                </div>
+                <button
+                  onClick={() => setRecursiveExpandState(null)}
+                  className="p-2 hover:bg-gray-800 rounded-lg text-gray-400 hover:text-white transition-all"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              {/* 宫格数量选择器 */}
+              <div className="mb-4 p-4 bg-purple-500/10 border border-purple-500/30 rounded-xl">
+                <div className="flex items-center gap-3 mb-3">
+                  <span className="text-sm text-purple-400 font-bold">展开配置</span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <label className="text-xs text-gray-400 font-bold">宫格数量:</label>
+                  <select
+                    className="flex-1 bg-gray-900 border border-purple-500/50 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                    value={recursiveExpandState.gridCount}
+                    onChange={(e) => setRecursiveExpandState({
+                      ...recursiveExpandState,
+                      gridCount: Number(e.target.value) as 4 | 9
+                    })}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <option value={4}>4宫格 (2×2)</option>
+                    <option value={9}>9宫格 (3×3)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto mb-4">
+                {/* 提示词编辑 */}
+                <textarea
+                  className="w-full h-[400px] bg-gray-900 border border-purple-500/30 rounded-lg px-4 py-3 text-sm text-white leading-relaxed focus:outline-none focus:ring-2 focus:ring-purple-500 resize-none font-mono"
+                  placeholder="在此输入或编辑提示词内容..."
+                  value={recursiveExpandState.prompt}
+                  onChange={(e) => setRecursiveExpandState({
+                    ...recursiveExpandState,
+                    prompt: e.target.value
+                  })}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  autoFocus
+                />
+                <div className="mt-2 text-xs text-gray-500">
+                  字符数: {recursiveExpandState.prompt.length}
+                </div>
+              </div>
+
+              <div className="flex gap-3">
+                <button
+                  onClick={handleSaveRecursiveExpand}
+                  className="flex-1 bg-purple-600 hover:bg-purple-500 text-white text-sm font-bold py-3 rounded-xl uppercase tracking-wider transition-all shadow-lg"
+                >
+                  生成展开面板
+                </button>
+                <button
+                  onClick={() => setRecursiveExpandState(null)}
+                  className="flex-1 bg-gray-800 hover:bg-gray-700 text-gray-400 text-sm font-bold py-3 rounded-xl uppercase tracking-wider transition-all"
+                >
+                  取消
+                </button>
               </div>
             </div>
           </div>

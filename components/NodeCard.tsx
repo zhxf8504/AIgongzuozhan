@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { NodeData, NodeType, StyleType, EngineType, VideoGenerationMode, MaterialItem } from '../types';
+import { NodeData, NodeType, StyleType, EngineType, VideoGenerationMode, MaterialItem, Connection } from '../types';
 import {
   X,
   Settings2,
@@ -20,11 +20,15 @@ import {
   Upload,
   Film,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Sparkles,
+  Copy
 } from 'lucide-react';
 import { analyzeScript, generateImagePrompt, generateImage, optimizePrompt, generateBlendPrompt, generateBlendImage, generateDirectorPrompt, generateDirectorImage, generateStoryboardPrompt, generateStoryboardImage, upscaleImage, uploadImage, generateVideoPrompt, generateVideo } from '../services/geminiService';
 import { STYLES, ENGINES, CAMERA_ANGLES, SHOT_SIZES, ANGLE_EN_MAP, SHOT_SIZE_EN_MAP, IMAGE_MODELS, VIDEO_MODELS, VIDEO_MODES, MODEL_MODE_SUPPORT, CAMERA_MOVEMENTS } from '../constants';
 import { base64ToBlobUrl, revokeBlobUrl, isBase64Image } from '../utils/imageUtils';
+import { taskQueue } from '../services/queue/TaskQueueManager';
+import { DetailRefineNodeWrapper } from './DetailRefineNodeWrapper';
 
 interface MaterialPanelData {
   id: string;
@@ -54,6 +58,7 @@ interface NodeCardProps {
   onStartConnection: (position: { x: number; y: number }) => void;
   onEndConnection: () => void;
   allNodes: NodeData[];
+  connections: Connection[]; // ✨ 新增：所有连接数据，用于获取 imageIndex
   onConsumePoints: (amount: number, description?: string) => Promise<boolean>;
   onBatchAddNodes?: (characters: any[], scenes: any[], basePos: {x: number, y: number}) => void;
   onContextMenu: (e: React.MouseEvent, nodeId: string) => void;
@@ -62,6 +67,10 @@ interface NodeCardProps {
   templates: PromptTemplate[];
   scale: number;
   materialPanels?: Map<string, MaterialPanelData>;
+  // v3.0.5 分镜展开面板创建回调（返回panelId）
+  onCreateExpandPanel?: (sourceNodeId: string, sourceGridIndex: number, gridCount: 4 | 9, imageUrl: string, prompt: string) => string;
+  // v3.0.5 更新展开面板图片回调（用于异步生成）
+  onUpdateExpandPanelImage?: (panelId: string, imageUrl: string) => void;
 }
 
 // 防抖 Hook
@@ -169,6 +178,67 @@ const GenerateButton: React.FC<{
   </button>
 );
 
+// 进度指示器组件（方案B-P1优先级2）
+const ProgressIndicator: React.FC<{
+  progressInfo?: {
+    stage: 'submitting' | 'queued' | 'processing' | 'finalizing';
+    progress: number;
+    elapsedTime: number;
+    estimatedTime?: number;
+    stageDescription?: string;
+  };
+  defaultMessage: string;
+  color?: string;
+}> = ({ progressInfo, defaultMessage, color = 'blue' }) => {
+  // 阶段描述映射
+  const stageDescriptions = {
+    submitting: '正在提交任务...',
+    queued: '任务已进入队列，等待处理...',
+    processing: '正在生成中...',
+    finalizing: '正在收尾，即将完成...'
+  };
+
+  const displayMessage = progressInfo?.stageDescription ||
+    (progressInfo ? stageDescriptions[progressInfo.stage] : defaultMessage);
+
+  return (
+    <div className="flex flex-col items-center gap-3">
+      <Loader2 className={`animate-spin text-${color}-500 w-8 h-8`} />
+      <div className="flex flex-col items-center gap-1">
+        <span className="text-xs font-bold text-white uppercase tracking-widest">
+          {displayMessage}
+        </span>
+
+        {progressInfo && (
+          <>
+            {/* 已等待时间 */}
+            <span className="text-[10px] text-gray-400">
+              已等待 {progressInfo.elapsedTime} 秒
+            </span>
+
+            {/* 预估剩余时间 */}
+            {progressInfo.estimatedTime !== undefined && (
+              <span className="text-[10px] text-gray-500">
+                预计还需 {progressInfo.estimatedTime} 秒
+              </span>
+            )}
+
+            {/* 进度条 */}
+            {progressInfo.progress > 0 && (
+              <div className="w-32 h-1.5 bg-gray-800 rounded-full overflow-hidden mt-1">
+                <div
+                  className={`h-full bg-${color}-500 transition-all duration-300`}
+                  style={{ width: `${progressInfo.progress}%` }}
+                />
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
+
 const NodeCard: React.FC<NodeCardProps> = ({
   node,
   isSelected,
@@ -181,6 +251,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
   onStartConnection,
   onEndConnection,
   allNodes,
+  connections, // ✨ 新增：连接数据
   onConsumePoints,
   onBatchAddNodes,
   onContextMenu,
@@ -188,7 +259,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
   onSaveTemplate,
   templates,
   scale,
-  materialPanels
+  materialPanels,
+  onCreateExpandPanel, // v3.0.5
+  onUpdateExpandPanelImage // v3.0.5 异步更新图片
 }) => {
   // 防抖包装 onUpdateContent（300ms延迟）
   const debouncedUpdateContent = useDebounce(onUpdateContent, 300);
@@ -205,6 +278,10 @@ const NodeCard: React.FC<NodeCardProps> = ({
   // 节点容器 ref，用于获取实际高度
   const nodeRef = useRef<HTMLDivElement>(null);
   const paramsRef = useRef<HTMLDivElement>(null);
+
+  // ========== v3.2.0 任务队列统计状态 ==========
+  const [taskStats, setTaskStats] = useState<{ queued: number; running: number } | null>(null);
+  const [isCancelling, setIsCancelling] = useState(false);
 
   // ========== 使用 ref 保存回调函数和 scale，防止监听器泄漏 ==========
   const onUpdatePositionRef = useRef(onUpdatePosition);
@@ -226,6 +303,48 @@ const NodeCard: React.FC<NodeCardProps> = ({
   const [isProcessing, setIsProcessing] = useState(false);
   const [optimizationTip, setOptimizationTip] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
+
+  // 进度反馈系统（方案B-P1优先级2）- 自动更新已等待时间
+  useEffect(() => {
+    if (isProcessing && node.progressInfo?.startTime) {
+      const timer = setInterval(() => {
+        const elapsedSeconds = Math.floor((Date.now() - (node.progressInfo!.startTime!)) / 1000);
+
+        // 更新已等待时间
+        onUpdateContent({
+          ...node.content,
+          progressInfo: {
+            ...node.progressInfo!,
+            elapsedTime: elapsedSeconds
+          }
+        });
+      }, 1000); // 每秒更新一次
+
+      return () => clearInterval(timer);
+    }
+  }, [isProcessing, node.progressInfo?.startTime]);
+
+  // ========== v3.2.0 定期更新任务统计（仅分镜节点）==========
+  useEffect(() => {
+    if (node.type !== NodeType.STORYBOARD) return;
+
+    const updateTaskStats = () => {
+      const stats = taskQueue.getNodeStats(node.id);
+      if (stats && (stats.queued > 0 || stats.running > 0)) {
+        setTaskStats({ queued: stats.queued, running: stats.running });
+      } else {
+        setTaskStats(null); // 无任务时隐藏角标
+      }
+    };
+
+    // 立即更新一次
+    updateTaskStats();
+
+    // 每 2 秒更新一次
+    const timer = setInterval(updateTaskStats, 2000);
+
+    return () => clearInterval(timer);
+  }, [node.id, node.type]);
 
   // 模板管理状态
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
@@ -311,10 +430,27 @@ const NodeCard: React.FC<NodeCardProps> = ({
     setDraggedIndex(null);
   };
 
+  // ========== v3.2.0 取消节点所有任务 ==========
+  const handleCancelTasks = () => {
+    setIsCancelling(true);
+    const cancelledCount = taskQueue.cancelNodeTasks(node.id);
+    console.log(`🗑️ 已取消节点 ${node.id} 的 ${cancelledCount} 个任务`);
+
+    // 1秒后重置取消状态
+    setTimeout(() => {
+      setIsCancelling(false);
+      setTaskStats(null);
+    }, 1000);
+  };
+
   // 提示词编辑窗口状态
   const [showPromptEditor, setShowPromptEditor] = useState(false);
   const [editingPrompt, setEditingPrompt] = useState('');
   const [upstreamPrompts, setUpstreamPrompts] = useState<Array<{ nodeName: string; prompt: string }>>([]);
+
+  // v3.0.5 分镜展开模式状态
+  const [expandGridCellIndex, setExpandGridCellIndex] = useState<number | null>(null);
+  const [expandGridCount, setExpandGridCount] = useState<4 | 9>(9);
 
   // ESC键关闭提示词编辑窗口
   useEffect(() => {
@@ -373,9 +509,125 @@ const NodeCard: React.FC<NodeCardProps> = ({
   };
 
   // 保存提示词编辑
-  const handleSavePrompt = () => {
+  const handleSavePrompt = async () => {
     console.log('保存提示词, 节点类型:', node.type, '提示词内容:', editingPrompt);
-    // 根据节点类型更新提示词
+
+    // v3.0.5 分镜展开模式处理（异步生成模式）
+    if (expandGridCellIndex !== null && onCreateExpandPanel && onUpdateExpandPanelImage) {
+      console.log('触发分镜展开模式, 格子:', expandGridCellIndex, '宫格数:', expandGridCount);
+
+      try {
+        // 扣除点数
+        const success = await onConsumePoints(10, `分镜展开第${expandGridCellIndex}格`);
+        if (!success) {
+          setShowPromptEditor(false);
+          setExpandGridCellIndex(null);
+          return;
+        }
+
+        // 获取当前分镜节点的完整图片
+        const fullStoryboardImage = node.content.image;
+        if (!fullStoryboardImage) {
+          alert('分镜节点还没有生成图片,无法展开');
+          setShowPromptEditor(false);
+          setExpandGridCellIndex(null);
+          return;
+        }
+
+        // ✅ 立即创建展开面板（图片URL为空字符串，显示loading）
+        const panelId = onCreateExpandPanel(
+          node.id,
+          expandGridCellIndex,
+          expandGridCount,
+          '', // ✅ 空字符串表示loading状态
+          editingPrompt
+        );
+
+        console.log('✅ 展开面板已创建（loading状态）, panelId:', panelId);
+
+        // ✅ 立即关闭编辑窗口
+        setExpandGridCellIndex(null);
+        setExpandGridCount(9);
+        setShowPromptEditor(false);
+
+        // ✅ 异步生成图片
+        (async () => {
+          try {
+            console.log('🔄 开始异步生成图片...');
+
+            // ✂️ 从完整分镜图中切割出单个格子的图片
+            const { cropGridCell } = await import('../utils/imageCrop');
+
+            // 原始分镜图默认为9宫格（3x3）
+            const gridCols = 3;
+            const gridRows = 3;
+
+            console.log('🔍 切割参数:', {
+              格子索引: expandGridCellIndex,
+              原始宫格: `${gridCols}x${gridRows}`
+            });
+
+            // 切割出单个格子的图片
+            const singleCellImage = await cropGridCell(
+              fullStoryboardImage,
+              expandGridCellIndex,
+              gridCols,
+              gridRows
+            );
+
+            console.log('✅ 单格图片已切割, 大小:', singleCellImage.length, '字符');
+
+            // 构建完整的提示词，包含宫格数量信息和一致性要求
+            const fullPrompt = `请根据参考图生成${expandGridCount}宫格图片（${expandGridCount === 4 ? '2x2' : '3x3'}），每个格子展示不同的角度或场景。
+
+【重要】人物严格一致性，严格参照参考图进行生成。确保所有格子中的人物外观、服装、特征完全一致。
+
+用户提示词：${editingPrompt}`;
+
+            console.log('🎨 调用AI生成宫格图:', {
+              宫格数: expandGridCount,
+              提示词长度: fullPrompt.length,
+              参考图大小: singleCellImage.length,
+              模型: node.content.model || 'gemini-3-pro-image-preview'
+            });
+
+            // 使用切割后的单张图片作为参考图生成新的宫格图
+            const model = node.content.model || 'gemini-3-pro-image-preview';
+            const expandedImage = await generateStoryboardImage(
+              fullPrompt, // ✅ 使用完整提示词，明确告知宫格数量
+              singleCellImage, // ✅ 使用切割后的单张图片
+              node.content.aspectRatio || '16:9',
+              model
+            );
+
+            console.log('🖼️ AI生成完成:', {
+              成功: !!expandedImage,
+              图片大小: expandedImage?.length || 0
+            });
+
+            if (expandedImage) {
+              // ✅ 异步更新展开面板的图片
+              onUpdateExpandPanelImage(panelId, expandedImage);
+              console.log('✅ 展开面板图片已更新');
+            } else {
+              console.error('❌ AI生成失败，图片为空');
+              alert('图片生成失败，请重试');
+            }
+          } catch (asyncError) {
+            console.error('异步生成图片失败:', asyncError);
+            alert('图片生成失败,请重试');
+          }
+        })(); // 立即执行异步函数
+
+      } catch (error) {
+        console.error('分镜展开失败:', error);
+        alert('分镜展开失败,请重试');
+        setExpandGridCellIndex(null);
+      }
+      return;
+    }
+
+    // 普通模式:保存提示词
     if (node.type === NodeType.CHARACTER || node.type === NodeType.SCENE || node.type === NodeType.BLEND || node.type === NodeType.DIRECTOR || node.type === NodeType.STORYBOARD || node.type === NodeType.VIDEO) {
       onUpdateContent({ prompt: editingPrompt });
     }
@@ -456,8 +708,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
     setShowLoadTemplate(false);
   };
 
-  // 图片裁切函数
-  const cropImageGrid = async (imageUrl: string, selectedCells: number[]): Promise<string[]> => {
+  // 图片裁切函数（支持4宫格、6宫格、9宫格）
+  const cropImageGrid = async (
+    imageUrl: string,
+    selectedCells: number[],
+    gridCols: number = 3,
+    gridRows: number = 3
+  ): Promise<string[]> => {
     return new Promise((resolve) => {
       const img = new Image();
       img.crossOrigin = 'anonymous';
@@ -469,15 +726,15 @@ const NodeCard: React.FC<NodeCardProps> = ({
           return;
         }
 
-        const cellWidth = img.width / 3;
-        const cellHeight = img.height / 3;
+        const cellWidth = img.width / gridCols;
+        const cellHeight = img.height / gridRows;
 
         const croppedImages: string[] = [];
 
         selectedCells.forEach(cellIndex => {
-          // cellIndex: 1-9, 转换为行列坐标
-          const row = Math.floor((cellIndex - 1) / 3);
-          const col = (cellIndex - 1) % 3;
+          // cellIndex: 1-N, 转换为行列坐标
+          const row = Math.floor((cellIndex - 1) / gridCols);
+          const col = (cellIndex - 1) % gridCols;
 
           canvas.width = cellWidth;
           canvas.height = cellHeight;
@@ -616,7 +873,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
   };
 
   // 处理参数区内的交互，标记为有交互状态
-  const handleParamsInteraction = () => {
+  const handleParamsInteraction = (e?: React.MouseEvent | React.KeyboardEvent) => {
+    e?.stopPropagation(); // 阻止事件冒泡到画布
     setHasInteraction(true);
   };
 
@@ -692,6 +950,19 @@ const NodeCard: React.FC<NodeCardProps> = ({
   const handleAction = async () => {
     console.log('handleAction 被调用, 节点类型:', node.type);
     setIsProcessing(true);
+
+    // 初始化进度信息（方案B-P1优先级2）
+    onUpdateContent({
+      ...node.content,
+      progressInfo: {
+        stage: 'submitting',
+        progress: 0,
+        elapsedTime: 0,
+        startTime: Date.now(),
+        stageDescription: '正在提交任务...'
+      }
+    });
+
     try {
       if (node.type === NodeType.SCRIPT) {
         console.log('执行剧本解析, 剧本文本长度:', node.content.text?.length);
@@ -702,25 +973,83 @@ const NodeCard: React.FC<NodeCardProps> = ({
         }
         onUpdateContent({ ...result, parsed: true });
       } else if (node.type === NodeType.CHARACTER || node.type === NodeType.SCENE) {
+        console.log('🎬 [NodeCard] ========== 开始生成图片 ==========');
+        console.log('📌 [NodeCard] 节点类型:', node.type);
+        console.log('📌 [NodeCard] 节点ID:', node.id);
+
         // 扣除点数
+        console.log('💰 [NodeCard] 准备扣除点数...');
         const success = await onConsumePoints(10, `生成${node.type === NodeType.CHARACTER ? '角色' : '场景'}图片`);
-        if (!success) return; // 点数不足或扣除失败，停止操作
+        if (!success) {
+          console.log('❌ [NodeCard] 点数不足或扣除失败，停止操作');
+          return;
+        }
+        console.log('✅ [NodeCard] 点数扣除成功');
 
         // 使用编辑提示词中的内容作为主要信息
         const userPrompt = node.content.prompt || '';
+        console.log('📝 [NodeCard] 用户提示词:', userPrompt || '(空)');
 
         const info = node.type === NodeType.CHARACTER
           ? userPrompt || `Character Name: ${node.content.name}. Appearance: ${node.content.appearance}. Clothing: ${node.content.clothing}. Personality: ${node.content.personality}`
           : userPrompt || `Scene Name: ${node.content.name}. Type: ${node.content.type}. Atmosphere: ${node.content.atmosphere}. Elements: ${node.content.elements}`;
+        console.log('📋 [NodeCard] 基础信息:', info);
 
+        console.log('🔄 [NodeCard] 调用 generateImagePrompt...');
         const finalPrompt = await generateImagePrompt(info, node.type === NodeType.CHARACTER ? 'character' : 'scene', node.content.style);
+        console.log('✅ [NodeCard] 最终提示词生成完成');
+        console.log('📝 [NodeCard] 最终提示词:', finalPrompt);
+
         const model = node.content.model || 'gemini-3-pro-image-preview';
         const aspectRatio = node.content.aspectRatio || '16:9';
+        console.log('🎨 [NodeCard] 使用模型:', model);
+        console.log('📐 [NodeCard] 画幅比例:', aspectRatio);
+
+        console.log('🔄 [NodeCard] 调用 generateImage...');
         const image = await generateImage(finalPrompt, aspectRatio, model);
+        console.log('🔍 [NodeCard] generateImage 返回值类型:', typeof image);
+        console.log('🔍 [NodeCard] generateImage 返回值:', image ? (image.startsWith('data:') ? '[Base64 图片数据]' : image) : 'null');
+
+        // 记录生成历史（后台统计）
+        if (image) {
+          console.log('📊 [NodeCard] 图片生成成功，准备记录生成历史...');
+          try {
+            const token = localStorage.getItem('dazzling_star_token');
+            await fetch('/api/generations/record', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`
+              },
+              body: JSON.stringify({
+                type: 'image',
+                engine: model.includes('kegeai') ? 'kegeai' : model.includes('volcano') ? 'volcano' : model.includes('minimax') ? 'minimax' : 'gemini',
+                model: model,
+                prompt: finalPrompt,
+                result_url: image,
+                points_consumed: 10,
+                status: 'success'
+              })
+            });
+            console.log('✅ [NodeCard] 生成历史记录成功');
+          } catch (err) {
+            console.error('❌ [NodeCard] 记录生成历史失败:', err);
+          }
+        } else {
+          console.error('❌ [NodeCard] 图片生成失败，image 为 null');
+        }
 
         // 只更新图片，保留用户在"编辑提示词"中输入的原始内容
         // AI生成的最终提示词保存到 generatedPrompt 字段（用于调试或查看）
-        onUpdateContent({ image, generatedPrompt: finalPrompt });
+        // 🔧 同时清除 progressInfo，避免 finally 块覆盖
+        console.log('🔄 [NodeCard] 准备更新节点内容...');
+        console.log('🔍 [NodeCard] 当前 node.content:', JSON.stringify(node.content, null, 2));
+        console.log('🔍 [NodeCard] 即将设置的 image 值:', image ? (image.startsWith('data:') ? '[Base64 图片数据，长度:' + image.length + ']' : image) : 'null');
+
+        onUpdateContent({ ...node.content, image, generatedPrompt: finalPrompt, progressInfo: undefined });
+
+        console.log('✅ [NodeCard] onUpdateContent 调用完成');
+        console.log('🎬 [NodeCard] ========== 图片生成流程结束 ==========');
       } else if (node.type === NodeType.BLEND) {
         // 溶图节点：获取上游节点的数据
         const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
@@ -757,10 +1086,38 @@ const NodeCard: React.FC<NodeCardProps> = ({
           model
         );
 
+        // 记录生成历史（后台统计）
+        if (blendedImage) {
+          try {
+            const token = localStorage.getItem('dazzling_star_token');
+            await fetch('/api/generations/record', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`
+              },
+              body: JSON.stringify({
+                type: 'image',
+                engine: model.includes('kegeai') ? 'kegeai' : model.includes('volcano') ? 'volcano' : model.includes('minimax') ? 'minimax' : 'gemini',
+                model: model,
+                prompt: blendPrompt,
+                result_url: blendedImage,
+                points_consumed: 10,
+                status: 'success'
+              })
+            });
+          } catch (err) {
+            console.error('记录生成历史失败:', err);
+          }
+        }
+
+        // 🔧 保留其他字段，同时清除 progressInfo 避免 finally 块覆盖
         onUpdateContent({
+          ...node.content,
           prompt: blendPrompt,
           image: blendedImage,
-          inputImages: allAvailableImages
+          inputImages: allAvailableImages,
+          progressInfo: undefined
         });
       } else if (node.type === NodeType.DIRECTOR) {
         // 导演工作台节点：获取上游节点的数据
@@ -801,12 +1158,40 @@ const NodeCard: React.FC<NodeCardProps> = ({
           model
         );
 
+        // 记录生成历史（后台统计）
+        if (directorImage) {
+          try {
+            const token = localStorage.getItem('dazzling_star_token');
+            await fetch('/api/generations/record', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`
+              },
+              body: JSON.stringify({
+                type: 'image',
+                engine: model.includes('kegeai') ? 'kegeai' : model.includes('volcano') ? 'volcano' : model.includes('minimax') ? 'minimax' : 'gemini',
+                model: model,
+                prompt: directorPrompt,
+                result_url: directorImage,
+                points_consumed: 10,
+                status: 'success'
+              })
+            });
+          } catch (err) {
+            console.error('记录生成历史失败:', err);
+          }
+        }
+
+        // 🔧 保留其他字段，同时清除 progressInfo 避免 finally 块覆盖
         onUpdateContent({
+          ...node.content,
           image: directorImage,
           inputImage: baseImage,
           prompt: directorPrompt, // 保存生成的提示词
           cameraAngle,
-          shotSize
+          shotSize,
+          progressInfo: undefined
         });
       } else if (node.type === NodeType.STORYBOARD) {
         // 分镜节点：获取上游节点的数据
@@ -822,17 +1207,20 @@ const NodeCard: React.FC<NodeCardProps> = ({
         const success = await onConsumePoints(10, '生成分镜');
         if (!success) return;
 
-        // 提取上游图片和提示词作为基础描述
+        // 提取上游图片作为参考图
         const baseImage = upstreamWithImage.content.image;
-        const baseDescription = upstreamWithImage.content.prompt || '场景图片';
 
-        // 获取用户在"编辑提示词"中输入的提示词
-        const userPrompt = node.content.prompt || '';
+        // 获取用户补充说明（参数区文本框）
+        const userNote = node.content.userNote || '';
 
-        // 生成分镜提示词
+        // 获取编辑提示词内容（编辑提示词弹窗）
+        const editPrompt = node.content.prompt || '';
+
+        // 生成分镜提示词（固定模板 + userNote + prompt）
         const storyboardPrompt = await generateStoryboardPrompt(
-          baseDescription,
-          userPrompt
+          baseImage,
+          userNote,
+          editPrompt
         );
 
         // 生成9宫格分镜图
@@ -844,18 +1232,60 @@ const NodeCard: React.FC<NodeCardProps> = ({
           model
         );
 
+        // 记录生成历史（后台统计）
+        if (storyboardImage) {
+          try {
+            const token = localStorage.getItem('dazzling_star_token');
+            await fetch('/api/generations/record', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`
+              },
+              body: JSON.stringify({
+                type: 'image',
+                engine: model.includes('kegeai') ? 'kegeai' : model.includes('volcano') ? 'volcano' : model.includes('minimax') ? 'minimax' : 'gemini',
+                model: model,
+                prompt: storyboardPrompt,
+                result_url: storyboardImage,
+                points_consumed: 10,
+                status: 'success'
+              })
+            });
+          } catch (err) {
+            console.error('记录生成历史失败:', err);
+          }
+        }
+
+        // 🔧 保留其他字段，同时清除 progressInfo 避免 finally 块覆盖
         onUpdateContent({
+          ...node.content,
           prompt: storyboardPrompt,
           image: storyboardImage,
-          inputImage: baseImage
+          inputImage: baseImage,
+          progressInfo: undefined
         });
       } else if (node.type === NodeType.IMAGE_EDIT) {
-        // 图片编辑节点：裁切9宫格图片
-        const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
-        const upstreamWithImage = upstreamNodes.find(n => n.content.image);
+        // 图片编辑节点：裁切宫格图片（支持4/6/9宫格）
+        // 优先使用来自展开面板的图片（node.content.image），其次才是上游节点
+        let sourceImage = null;
 
-        if (!upstreamWithImage) {
-          alert('请先连接一个已生成9宫格图片的节点（分镜）');
+        if (node.content.image) {
+          // 来自展开面板连接的图片
+          sourceImage = node.content.image;
+          console.log('✅ 使用展开面板连接的图片');
+        } else {
+          // 自动获取上游节点的图片
+          const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+          const upstreamWithImage = upstreamNodes.find(n => n.content.image);
+          if (upstreamWithImage) {
+            sourceImage = upstreamWithImage.content.image;
+            console.log('✅ 使用上游节点的图片');
+          }
+        }
+
+        if (!sourceImage) {
+          alert('请先连接一个已生成宫格图片的节点（分镜或展开面板）');
           return;
         }
 
@@ -865,16 +1295,28 @@ const NodeCard: React.FC<NodeCardProps> = ({
           return;
         }
 
+        // 获取宫格配置（默认3x3）
+        const gridMode = node.content.gridMode || '3x3';
+        const [gridCols, gridRows] = gridMode.split('x').map(Number);
+
         setIsProcessing(true);
 
         try {
-          // 裁切9宫格图片
-          const croppedImages = await cropImageGrid(upstreamWithImage.content.image, selectedCells);
+          // 裁切宫格图片
+          const croppedImages = await cropImageGrid(
+            sourceImage,
+            selectedCells,
+            gridCols,
+            gridRows
+          );
 
+          // 🔧 保留其他字段
           onUpdateContent({
-            inputImage: upstreamWithImage.content.image,
+            ...node.content,
+            inputImage: sourceImage,
             croppedImages: croppedImages,
-            selectedCells: selectedCells
+            selectedCells: selectedCells,
+            gridMode: gridMode
           });
         } catch (err) {
           console.error("Image cropping error:", err);
@@ -911,6 +1353,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         const scale = node.content.scale || 2;
         const userNote = node.content.userNote || '';
+        const artStyle = node.content.artStyle || '电影概念艺术';
 
         // 消耗点数：每张图片10点
         const success = await onConsumePoints(10 * inputImages.length, `超分${inputImages.length}张图片`);
@@ -922,13 +1365,15 @@ const NodeCard: React.FC<NodeCardProps> = ({
           // 批量超分处理
           const upscaledImages: string[] = [];
           for (const img of inputImages) {
-            const upscaled = await upscaleImage(img, scale, userNote);
+            const upscaled = await upscaleImage(img, scale, userNote, artStyle);
             if (upscaled) {
               upscaledImages.push(upscaled);
             }
           }
 
+          // 🔧 保留其他字段
           onUpdateContent({
+            ...node.content,
             upscaledImages: upscaledImages,
             scale: scale
             // 注意：不保存inputImages以节省内存，输入图片会从上游节点动态获取
@@ -953,15 +1398,26 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         // 获取输入图片（可能是单张或多张）
         let inputImages: string[] = [];
-        if (upstreamNode.content.upscaledImages && upstreamNode.content.upscaledImages.length > 0) {
+        if (upstreamNode.content.uploadedUrls && upstreamNode.content.uploadedUrls.length > 0) {
+          // 🔧 来自另一个上传下载节点的URL
+          inputImages = upstreamNode.content.uploadedUrls;
+          console.log('📤 上游是上传下载节点，图片数量:', inputImages.length);
+        } else if (upstreamNode.content.upscaledImages && upstreamNode.content.upscaledImages.length > 0) {
           // 来自超分节点的多张图片
           inputImages = upstreamNode.content.upscaledImages;
+          console.log('🔍 上游是超分节点，图片数量:', inputImages.length);
         } else if (upstreamNode.content.croppedImages && upstreamNode.content.croppedImages.length > 0) {
           // 来自图片编辑节点的多张图片
           inputImages = upstreamNode.content.croppedImages;
+          console.log('✂️ 上游是图片编辑节点，图片数量:', inputImages.length);
+        } else if (upstreamNode.content.outputImage) {
+          // 🆕 来自细节重绘节点的输出图片
+          inputImages = [upstreamNode.content.outputImage];
+          console.log('🖌️ 上游是细节重绘节点');
         } else if (upstreamNode.content.image) {
           // 单张图片
           inputImages = [upstreamNode.content.image];
+          console.log('🖼️ 上游是单图节点');
         }
 
         if (inputImages.length === 0) {
@@ -1000,7 +1456,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
           const filteredUrls = uploadedUrls.filter(url => url !== '');
 
+          // 🔧 保留其他字段
           onUpdateContent({
+            ...node.content,
             inputImages: inputImages,
             uploadedUrls: filteredUrls, // 过滤失败的上传
             image: filteredUrls[0] || '', // 添加第一张图片的URL，让溶图节点能识别
@@ -1013,6 +1471,161 @@ const NodeCard: React.FC<NodeCardProps> = ({
         } finally {
           setIsProcessing(false);
           setTimeout(() => setUploadProgress(0), 2000); // 2秒后重置进度条
+        }
+
+        return; // 跳过后面的 setIsProcessing
+      } else if (node.type === NodeType.DETAIL_REFINE) {
+        // 细节重绘节点：调用云端ComfyUI工作流修复图片细节
+        const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+        const upstreamNode = upstreamNodes[0];
+
+        if (!upstreamNode) {
+          alert('请先连接一个已生成图片的节点');
+          return;
+        }
+
+        // 🔧 修复：从连接的 imageIndex 获取正确的图片索引
+        const incomingConnection = connections.find(c => c.targetId === node.id && c.sourceId === upstreamNode.id);
+        const imageIndex = incomingConnection?.imageIndex ?? 0; // 默认为0（第一张）
+
+        let inputImage: string | null = null;
+
+        if (upstreamNode.content.uploadedUrls && upstreamNode.content.uploadedUrls.length > 0) {
+          // 从上传下载节点的多张图片中选择（根据连接的 imageIndex）
+          const urls = upstreamNode.content.uploadedUrls;
+          const index = Math.min(imageIndex, urls.length - 1);
+          inputImage = urls[index];
+        } else if (upstreamNode.content.outputImage) {
+          // 从细节重绘节点的输出
+          inputImage = upstreamNode.content.outputImage;
+        } else if (upstreamNode.content.image) {
+          // 从通用图片字段
+          inputImage = upstreamNode.content.image;
+        }
+
+        if (!inputImage) {
+          alert('上游节点没有可用的图片');
+          return;
+        }
+
+        const intensity = node.content.intensity || 'medium';
+        const positivePrompt = node.content.positivePrompt || '丰富的细节，8k，细节明确';
+        const negativePrompt = node.content.negativePrompt || '丑陋的，残缺的，低质量';
+
+        // 扣除点数
+        const success = await onConsumePoints(10, '细节重绘');
+        if (!success) return;
+
+        setIsProcessing(true);
+
+        try {
+          // 调用云端渲染API
+          const token = localStorage.getItem('dazzling_star_token');
+          const response = await fetch('/api/render-tasks', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${token}`
+            },
+            body: JSON.stringify({
+              inputKey: inputImage,
+              engine: 'runninghub',
+              params: {
+                intensity: intensity,
+                positivePrompt: positivePrompt,  // ✨ 正向提示词
+                negativePrompt: negativePrompt   // ✨ 负向提示词
+              },
+              idempotencyKey: `${node.id}-${Date.now()}`
+            })
+          });
+
+          if (!response.ok) {
+            const error = await response.json();
+            throw new Error(error.message || '创建渲染任务失败');
+          }
+
+          const result = await response.json();
+          const taskId = result.id; // ✅ 修复：后端返回的字段名是 id，不是 taskId
+
+          console.log('✅ 细节重绘任务已创建:', taskId);
+
+          // 保存任务ID到节点
+          onUpdateContent({
+            ...node.content,
+            taskId: taskId,
+            status: 'processing',
+            inputImage: inputImage
+          });
+
+          // 轮询任务状态
+          const pollInterval = setInterval(async () => {
+            try {
+              const statusResponse = await fetch(`/api/render-tasks/${taskId}`, {
+                headers: {
+                  'Authorization': `Bearer ${token}`
+                }
+              });
+
+              if (!statusResponse.ok) {
+                throw new Error('获取任务状态失败');
+              }
+
+              const task = await statusResponse.json();
+
+              console.log('📊 任务状态:', task.status, '进度:', task.progress);
+
+              // 更新进度
+              onUpdateContent({
+                ...node.content,
+                status: task.status,
+                progress: task.progress || 0,
+                taskId: taskId,
+                inputImage: inputImage
+              });
+
+              // 任务完成
+              if (task.status === 'succeeded' && task.outputUrl) {
+                clearInterval(pollInterval);
+                onUpdateContent({
+                  ...node.content,
+                  outputImage: task.outputUrl,
+                  status: 'completed',
+                  taskId: taskId,
+                  inputImage: inputImage
+                });
+                console.log('✅ 细节重绘完成:', task.outputUrl);
+                setIsProcessing(false);
+              }
+
+              // 任务失败
+              if (task.status === 'failed') {
+                clearInterval(pollInterval);
+                onUpdateContent({
+                  ...node.content,
+                  status: 'failed',
+                  errorMessage: task.errorMessage || '渲染失败',
+                  taskId: taskId,
+                  inputImage: inputImage
+                });
+                console.error('❌ 细节重绘失败:', task.errorMessage);
+                setIsProcessing(false);
+              }
+
+              // 任务取消
+              if (task.status === 'cancelled') {
+                clearInterval(pollInterval);
+                setIsProcessing(false);
+              }
+            } catch (pollError) {
+              console.error('轮询任务状态失败:', pollError);
+              // 继续轮询
+            }
+          }, 10000); // 每10秒轮询一次（避免429错误，3分钟任务仅18次请求）
+
+        } catch (err) {
+          console.error('细节重绘失败:', err);
+          alert(`细节重绘失败: ${err}`);
+          setIsProcessing(false);
         }
 
         return; // 跳过后面的 setIsProcessing
@@ -1215,7 +1828,40 @@ const NodeCard: React.FC<NodeCardProps> = ({
             }
           }
 
+          // 记录生成历史（后台统计 - 批量记录）
+          if (videos.length > 0) {
+            try {
+              const token = localStorage.getItem('dazzling_star_token');
+              const model = node.content.model || 'veo3.1-pro';
+              const engine = model.includes('volcano') ? 'volcano' : model.includes('pollo') ? 'pollo' : 'gemini';
+
+              // 批量记录所有视频生成
+              const generations = videos.map(video => ({
+                type: 'video',
+                engine: engine,
+                model: model,
+                prompt: video.prompt,
+                result_url: video.url,
+                points_consumed: pointsCost / videos.length, // 平均分配点数
+                status: 'success'
+              }));
+
+              await fetch('/api/generations/record-batch', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Authorization': `Bearer ${token}`
+                },
+                body: JSON.stringify({ generations })
+              });
+            } catch (err) {
+              console.error('记录生成历史失败:', err);
+            }
+          }
+
+          // 🔧 保留其他字段
           onUpdateContent({
+            ...node.content,
             videos: videos,
             aspectRatio: node.content.aspectRatio || '16:9',
             mode: currentMode,
@@ -1231,9 +1877,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
         return; // 跳过后面的 setIsProcessing
       }
     } catch (err) {
-      console.error("Node action error:", err);
+      console.error("❌ [NodeCard] handleAction 异常:", err);
     } finally {
+      console.log('🔚 [NodeCard] finally 块执行');
       setIsProcessing(false);
+      console.log('✅ [NodeCard] finally - 已停止加载状态');
+      // 注意：不再调用 onUpdateContent，因为会用旧的 node.content 覆盖已设置的 image
+      // progressInfo 已在各节点的图片设置处同时清除
     }
   };
 
@@ -1259,6 +1909,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
     [NodeType.STORYBOARD]: 'indigo',
     [NodeType.IMAGE_EDIT]: 'pink',
     [NodeType.SUPER_RES]: 'yellow',
+    [NodeType.DETAIL_REFINE]: 'violet',
     [NodeType.UPLOAD]: 'cyan',
     [NodeType.VIDEO]: 'emerald',
   }[node.type] || 'gray';
@@ -1321,6 +1972,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
           n.content.uploadedUrls.forEach((url: string, imgIdx: number) => {
             uploadImages.push({ url, label: `上传${nodeIdx + 1}-${imgIdx + 1}` });
           });
+        } else if (n.content.outputImage) {
+          // 🆕 来自细节重绘节点
+          uploadImages.push({ url: n.content.outputImage, label: `重绘${nodeIdx + 1}` });
         } else if (n.content.image) {
           // 单张图片（角色/场景/溶图/导演工作台/分镜）
           const nodeType = n.type === NodeType.CHARACTER ? '角色' :
@@ -1354,6 +2008,42 @@ const NodeCard: React.FC<NodeCardProps> = ({
         const imageUrls = upstreamNode?.content?.uploadedUrls || [];
         return imageUrls.map((url: string, idx: number) => ({ url, label: `图${idx + 1}` }));
       }
+      return [];
+    } else if (node.type === NodeType.DETAIL_REFINE) {
+      // 细节重绘节点：显示输入图片
+      // 优先使用 inputImage（任务执行后保存的），如果没有则从上游节点获取
+      if (node.content.inputImage) {
+        return [{ url: node.content.inputImage, label: '输入图', type: 'input' }];
+      }
+
+      // 从上游节点获取图片（连接阶段使用）
+      const upstreamWithImage = upstreamNodes.find(n =>
+        n.content.image ||
+        n.content.uploadedUrls?.length > 0 ||
+        n.content.outputImage
+      );
+
+      if (upstreamWithImage) {
+        // 🔧 修复：从连接的 imageIndex 获取正确的图片索引
+        const incomingConnection = connections.find(c => c.targetId === node.id && c.sourceId === upstreamWithImage.id);
+        const imageIndex = incomingConnection?.imageIndex ?? 0;
+
+        // 优先使用 uploadedUrls（上传下载节点输出）
+        if (upstreamWithImage.content.uploadedUrls?.length > 0) {
+          const urls = upstreamWithImage.content.uploadedUrls;
+          const index = Math.min(imageIndex, urls.length - 1);
+          return [{ url: urls[index], label: `输入图 #${index + 1}`, type: 'input' }];
+        }
+        // 其次使用 outputImage（细节重绘节点输出）
+        if (upstreamWithImage.content.outputImage) {
+          return [{ url: upstreamWithImage.content.outputImage, label: '输入图', type: 'input' }];
+        }
+        // 最后使用 image（通用图片字段）
+        if (upstreamWithImage.content.image) {
+          return [{ url: upstreamWithImage.content.image, label: '输入图', type: 'input' }];
+        }
+      }
+
       return [];
     }
 
@@ -1490,6 +2180,35 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 </div>
               )}
             </>
+          ) : node.type === NodeType.DETAIL_REFINE ? (
+            // 细节重绘节点：紫色边框，输入图标签
+            <div className="flex flex-col gap-1">
+              <div className="text-[8px] text-violet-400 font-bold">输入</div>
+              <div className="flex flex-row gap-1">
+                {orderedPreviewImages.map((img, idx) => (
+                  <div
+                    key={idx}
+                    className={`relative w-16 h-16 bg-gray-900 rounded border border-violet-500/50 overflow-hidden cursor-pointer transition-all ${draggedIndex === idx ? 'opacity-50 scale-95' : 'hover:border-violet-400'}`}
+                    draggable
+                    onDragStart={(e) => handleDragStart(e, idx)}
+                    onDragOver={handleDragOver}
+                    onDrop={(e) => handleDrop(e, idx)}
+                    onDragEnd={handleDragEnd}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (draggedIndex === null) {
+                        onImageClick(img.url);
+                      }
+                    }}
+                  >
+                    <img src={getOptimizedImageUrl(img.url)} alt={img.label} className="w-full h-full object-cover pointer-events-none" />
+                    <div className="absolute bottom-0 left-0 right-0 bg-violet-500/80 text-white text-[8px] font-bold text-center px-1 py-0.5 pointer-events-none">
+                      {img.label}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           ) : (
             // 其他节点：一排显示
             orderedPreviewImages.map((img, idx) => (
@@ -1538,8 +2257,32 @@ const NodeCard: React.FC<NodeCardProps> = ({
              node.type === NodeType.STORYBOARD ? '分镜生成' :
              node.type === NodeType.IMAGE_EDIT ? '图片编辑' :
              node.type === NodeType.SUPER_RES ? '图片超分' :
+             node.type === NodeType.DETAIL_REFINE ? '细节重绘' :
              node.type === NodeType.UPLOAD ? '上传下载' : '视频生成'}
           </span>
+
+          {/* v3.2.0 分镜节点任务统计小角标 */}
+          {node.type === NodeType.STORYBOARD && taskStats && (
+            <div className="flex items-center gap-1 bg-gray-800/80 text-blue-400 rounded-full px-2 py-1 text-[10px] font-bold">
+              {isCancelling ? (
+                <span>取消中...</span>
+              ) : (
+                <>
+                  <span>运行中:{taskStats.running} 排队:{taskStats.queued}</span>
+                  <button
+                    className="ml-1 text-gray-400 hover:text-red-400 transition-colors"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCancelTasks();
+                    }}
+                    title="取消所有任务"
+                  >
+                    <X size={12} />
+                  </button>
+                </>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1654,7 +2397,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
             <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center group shadow-inner">
               {node.content.image ? (
                 <>
-                  <img src={getOptimizedImageUrl(node.content.image)} alt="Preview" className="w-full h-full object-cover" />
+                  <img
+                    src={getOptimizedImageUrl(node.content.image)}
+                    alt="Preview"
+                    className="w-full h-full object-cover cursor-pointer"
+                  />
                   <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                     <button
                       onClick={() => onImageClick(node.content.image)}
@@ -1672,11 +2419,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
               )}
               {isProcessing && (
                 <div className="absolute inset-0 bg-black/70 backdrop-blur-sm flex flex-col items-center justify-center gap-3">
-                  <Loader2 className="animate-spin text-blue-500 w-8 h-8" />
-                  <div className="flex flex-col items-center">
-                    <span className="text-xs font-bold text-white uppercase tracking-widest">AI 正在绘制</span>
-                    <span className="text-[10px] text-gray-500">正在调用 {node.content.engine} 模型...</span>
-                  </div>
+                  <ProgressIndicator
+                    progressInfo={node.progressInfo}
+                    defaultMessage="AI 正在绘制"
+                    color="blue"
+                  />
+                  <span className="text-[10px] text-gray-500">正在调用 {node.content.engine} 模型...</span>
                 </div>
               )}
             </div>
@@ -1689,7 +2437,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
             <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center group shadow-inner">
               {node.content.image ? (
                 <>
-                  <img src={getOptimizedImageUrl(node.content.image)} alt="Blended" className="w-full h-full object-cover" />
+                  <img
+                    src={getOptimizedImageUrl(node.content.image)}
+                    alt="Blended"
+                    className="w-full h-full object-cover cursor-pointer"
+                    
+                  />
                   <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                     <button
                       onClick={() => onImageClick(node.content.image)}
@@ -1707,11 +2460,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
               )}
               {isProcessing && (
                 <div className="absolute inset-0 bg-black/70 backdrop-blur-sm flex flex-col items-center justify-center gap-3">
-                  <Loader2 className="animate-spin text-orange-500 w-8 h-8" />
-                  <div className="flex flex-col items-center">
-                    <span className="text-xs font-bold text-white uppercase tracking-widest">AI 正在融合</span>
-                    <span className="text-[10px] text-gray-500">确保人物场景一致性...</span>
-                  </div>
+                  <ProgressIndicator
+                    progressInfo={node.progressInfo}
+                    defaultMessage="AI 正在融合"
+                    color="orange"
+                  />
+                  <span className="text-[10px] text-gray-500">确保人物场景一致性...</span>
                 </div>
               )}
             </div>
@@ -1734,7 +2488,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
             <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center group shadow-inner">
               {node.content.image ? (
                 <>
-                  <img src={getOptimizedImageUrl(node.content.image)} alt="Director" className="w-full h-full object-cover" />
+                  <img
+                    src={getOptimizedImageUrl(node.content.image)}
+                    alt="Director"
+                    className="w-full h-full object-cover cursor-pointer"
+                    
+                  />
                   <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                     <button
                       onClick={() => onImageClick(node.content.image)}
@@ -1752,11 +2511,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
               )}
               {isProcessing && (
                 <div className="absolute inset-0 bg-black/70 backdrop-blur-sm flex flex-col items-center justify-center gap-3">
-                  <Loader2 className="animate-spin text-red-500 w-8 h-8" />
-                  <div className="flex flex-col items-center">
-                    <span className="text-xs font-bold text-white uppercase tracking-widest">AI 正在调整镜头</span>
-                    <span className="text-[10px] text-gray-500">电影级专业标准...</span>
-                  </div>
+                  <ProgressIndicator
+                    progressInfo={node.progressInfo}
+                    defaultMessage="AI 正在调整镜头"
+                    color="red"
+                  />
+                  <span className="text-[10px] text-gray-500">电影级专业标准...</span>
                 </div>
               )}
             </div>
@@ -1779,13 +2539,56 @@ const NodeCard: React.FC<NodeCardProps> = ({
             <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center group shadow-inner">
               {node.content.image ? (
                 <>
-                  <img src={getOptimizedImageUrl(node.content.image)} alt="Storyboard" className="w-full h-full object-cover" />
-                  <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                  <img
+                    src={getOptimizedImageUrl(node.content.image)}
+                    alt="Storyboard"
+                    className="w-full h-full object-cover"
+                  />
+
+                  {/* 3×3 可点击网格叠加层 - v3.0.5 分镜展开模式 */}
+                  <div className="absolute inset-0 grid grid-cols-3 grid-rows-3 gap-[2px] p-[2px]">
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 9].map(cellIndex => (
+                      <div
+                        key={cellIndex}
+                        className="relative bg-transparent hover:bg-purple-500/20 border border-transparent hover:border-purple-400 transition-all cursor-pointer group/cell"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          // 打开编辑提示词窗口,并标记是展开模式
+                          const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+                          const upstreamPrompts = upstreamNodes
+                            .map(n => ({
+                              nodeName: `${n.type}节点`,
+                              prompt: n.content.prompt || ''
+                            }))
+                            .filter(p => p.prompt);
+
+                          setUpstreamPrompts(upstreamPrompts);
+                          setEditingPrompt(node.content.prompt || '');
+                          setExpandGridCellIndex(cellIndex);
+                          setExpandGridCount(9); // 默认9宫格
+                          setShowPromptEditor(true);
+                        }}
+                      >
+                        {/* 格子编号悬停提示 */}
+                        <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover/cell:opacity-100 transition-opacity">
+                          <div className="bg-purple-500/90 text-white text-xs font-bold px-2 py-1 rounded">
+                            点击展开 #{cellIndex}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* 全图预览按钮 */}
+                  <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity">
                     <button
-                      onClick={() => onImageClick(node.content.image)}
-                      className="p-2 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onImageClick(node.content.image);
+                      }}
+                      className="p-2 bg-black/50 backdrop-blur-md rounded-full text-white hover:bg-black/70 transition-all"
                     >
-                      <Maximize2 size={18} />
+                      <Maximize2 size={16} />
                     </button>
                   </div>
                 </>
@@ -1797,11 +2600,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
               )}
               {isProcessing && (
                 <div className="absolute inset-0 bg-black/70 backdrop-blur-sm flex flex-col items-center justify-center gap-3">
-                  <Loader2 className="animate-spin text-indigo-500 w-8 h-8" />
-                  <div className="flex flex-col items-center">
-                    <span className="text-xs font-bold text-white uppercase tracking-widest">AI 正在生成分镜</span>
-                    <span className="text-[10px] text-gray-500">生成3x3九宫格布局...</span>
-                  </div>
+                  <ProgressIndicator
+                    progressInfo={node.progressInfo}
+                    defaultMessage="AI 正在生成分镜"
+                    color="indigo"
+                  />
+                  <span className="text-[10px] text-gray-500">生成3x3九宫格布局...</span>
                 </div>
               )}
             </div>
@@ -1809,59 +2613,123 @@ const NodeCard: React.FC<NodeCardProps> = ({
         )}
 
         {node.type === NodeType.IMAGE_EDIT && (() => {
-          // 自动获取上游节点的9宫格图片
-          const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
-          const upstreamWithImage = upstreamNodes.find(n => n.content.image);
-          const displayImage = upstreamWithImage?.content.image;
+          // 优先使用节点自己的image（来自展开面板连接）
+          let displayImage = null;
+          let imageSource = '';
+
+          if (node.content.image) {
+            // 节点自己的图片（来自展开面板或其他来源）
+            displayImage = node.content.image;
+            imageSource = `展开面板连接`;
+            console.log('📷 IMAGE_EDIT显示节点自己的图片:', {
+              图片大小: displayImage.length
+            });
+          } else if (node.content.sourceImages && Array.isArray(node.content.sourceImages) && node.content.sourceImages.length > 0) {
+            // 来自展开面板的图片数组，使用第一张（备用）
+            displayImage = node.content.sourceImages[0];
+            imageSource = `展开面板 (共${node.content.sourceImages.length}张)`;
+            console.log('📷 IMAGE_EDIT显示来自展开面板的图片数组:', {
+              总数: node.content.sourceImages.length,
+              显示第: 1,
+              图片大小: displayImage.length
+            });
+          } else {
+            // 自动获取上游节点的9宫格图片
+            const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+            const upstreamWithImage = upstreamNodes.find(n => n.content.image);
+            displayImage = upstreamWithImage?.content.image;
+            imageSource = upstreamWithImage ? `节点: ${upstreamWithImage.type}` : '';
+          }
 
           return (<div className="space-y-3">
-            {/* 9宫格图片显示 + 勾选框 */}
-            {displayImage && (
-              <div>
-                <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">9宫格图片（点击选择格子）</label>
-                <div className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-800">
-                  <img src={displayImage} alt="Grid" className="w-full h-full object-cover" />
-                  {/* 3×3 网格叠加层 */}
-                  <div className="absolute inset-0 grid grid-cols-3 grid-rows-3 gap-0">
-                    {[1, 2, 3, 4, 5, 6, 7, 8, 9].map(cell => {
-                      const selectedCells = node.content.selectedCells || [];
-                      const isSelected = selectedCells.includes(cell);
-                      return (
-                        <div
-                          key={cell}
-                          className={`border-2 flex items-center justify-center cursor-pointer transition-all ${
-                            isSelected
-                              ? 'bg-pink-500/40 border-pink-400 shadow-inner'
-                              : 'border-gray-600/60 hover:bg-white/20 hover:border-gray-400'
-                          }`}
-                          onClick={() => {
-                            const currentSelected = node.content.selectedCells || [];
-                            const newSelected = isSelected
-                              ? currentSelected.filter((c: number) => c !== cell)
-                              : [...currentSelected, cell].sort((a, b) => a - b);
-                            onUpdateContent({ selectedCells: newSelected });
-                          }}
-                        >
-                          {isSelected && (
-                            <div className="w-10 h-10 rounded-full bg-pink-500 text-white flex items-center justify-center text-sm font-black shadow-lg">
-                              {cell}
-                            </div>
-                          )}
-                          {!isSelected && (
-                            <div className="w-8 h-8 rounded-full bg-gray-800/80 text-gray-400 flex items-center justify-center text-xs font-black opacity-60">
-                              {cell}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-                <div className="mt-2 text-[10px] text-gray-500">
-                  已选择: {(node.content.selectedCells || []).length > 0 ? (node.content.selectedCells || []).join(', ') + ` (共${(node.content.selectedCells || []).length}个格子)` : '未选择任何格子'}
-                </div>
+            {/* 显示图片来源 */}
+            {displayImage && imageSource && (
+              <div className="text-[9px] text-purple-400 bg-purple-500/10 px-2 py-1 rounded">
+                📷 图片来源: {imageSource}
               </div>
             )}
+
+            {/* 宫格模式选择器 */}
+            {displayImage && (
+              <div className="bg-gray-900/50 border border-gray-800 rounded-lg p-3">
+                <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">宫格模式</label>
+                <select
+                  className="w-full bg-gray-900 border border-gray-800 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-pink-500"
+                  value={node.content.gridMode || '3x3'}
+                  onChange={(e) => {
+                    onUpdateContent({ gridMode: e.target.value, selectedCells: [] }); // 切换模式时清空已选格子
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="2x2">4宫格 (2×2)</option>
+                  <option value="2x3">6宫格 (2×3)</option>
+                  <option value="3x2">6宫格 (3×2)</option>
+                  <option value="3x3">9宫格 (3×3)</option>
+                </select>
+              </div>
+            )}
+
+            {/* 宫格图片显示 + 勾选框 */}
+            {displayImage && (() => {
+              const gridMode = node.content.gridMode || '3x3';
+              const [gridCols, gridRows] = gridMode.split('x').map(Number);
+              const totalCells = gridCols * gridRows;
+              const cellsArray = Array.from({ length: totalCells }, (_, i) => i + 1);
+
+              return (
+                <div>
+                  <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">
+                    {gridMode === '2x2' ? '4宫格' : gridMode === '2x3' || gridMode === '3x2' ? '6宫格' : '9宫格'}图片（点击选择格子）
+                  </label>
+                  <div className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-800">
+                    <img
+                      src={displayImage}
+                      alt="Grid"
+                      className="w-full h-full object-cover cursor-pointer"
+                    />
+                    {/* 动态网格叠加层 */}
+                    <div className={`absolute inset-0 grid gap-0`} style={{ gridTemplateColumns: `repeat(${gridCols}, 1fr)`, gridTemplateRows: `repeat(${gridRows}, 1fr)` }}>
+                      {cellsArray.map(cell => {
+                        const selectedCells = node.content.selectedCells || [];
+                        const isSelected = selectedCells.includes(cell);
+                        return (
+                          <div
+                            key={cell}
+                            className={`border-2 flex items-center justify-center cursor-pointer transition-all ${
+                              isSelected
+                                ? 'bg-pink-500/40 border-pink-400 shadow-inner'
+                                : 'border-gray-600/60 hover:bg-white/20 hover:border-gray-400'
+                            }`}
+                            onClick={() => {
+                              const currentSelected = node.content.selectedCells || [];
+                              const newSelected = isSelected
+                                ? currentSelected.filter((c: number) => c !== cell)
+                                : [...currentSelected, cell].sort((a, b) => a - b);
+                              onUpdateContent({ selectedCells: newSelected });
+                            }}
+                          >
+                            {isSelected && (
+                              <div className="w-10 h-10 rounded-full bg-pink-500 text-white flex items-center justify-center text-sm font-black shadow-lg">
+                                {cell}
+                              </div>
+                            )}
+                            {!isSelected && (
+                              <div className="w-8 h-8 rounded-full bg-gray-800/80 text-gray-400 flex items-center justify-center text-xs font-black opacity-60">
+                                {cell}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="mt-2 text-[10px] text-gray-500">
+                    已选择: {(node.content.selectedCells || []).length > 0 ? (node.content.selectedCells || []).join(', ') + ` (共${(node.content.selectedCells || []).length}个格子)` : '未选择任何格子'}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* 占位符 - 没有输入图片时显示 */}
             {!displayImage && !node.content.croppedImages && (
@@ -1880,7 +2748,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 <div className="grid grid-cols-3 gap-2">
                   {node.content.croppedImages.map((img: string, idx: number) => (
                     <div key={idx} className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-800 group">
-                      <img src={getOptimizedImageUrl(img)} alt={`Cropped ${idx + 1}`} className="w-full h-full object-cover" />
+                      <img
+                        src={getOptimizedImageUrl(img)}
+                        alt={`Cropped ${idx + 1}`}
+                        className="w-full h-full object-cover cursor-pointer"
+                        
+                      />
                       <div className="absolute top-1 left-1 bg-pink-500 text-white text-[8px] font-black px-1.5 py-0.5 rounded">
                         {(node.content.selectedCells || [])[idx]}
                       </div>
@@ -1942,10 +2815,23 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">输入图片 ({displayImages.length}张)</label>
                 <div className="grid grid-cols-3 gap-2">
                   {displayImages.slice(0, 6).map((img: string, idx: number) => (
-                    <div key={idx} className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-800">
-                      <img src={getOptimizedImageUrl(img)} alt={`Input ${idx + 1}`} className="w-full h-full object-cover" />
+                    <div key={idx} className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-800 group">
+                      <img
+                        src={getOptimizedImageUrl(img)}
+                        alt={`Input ${idx + 1}`}
+                        className="w-full h-full object-cover cursor-pointer"
+                        
+                      />
                       <div className="absolute top-1 left-1 bg-gray-800 text-white text-[8px] font-black px-1.5 py-0.5 rounded">
                         原图 {idx + 1}
+                      </div>
+                      <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                        <button
+                          onClick={() => onImageClick(img)}
+                          className="p-2 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
+                        >
+                          <Maximize2 size={18} />
+                        </button>
                       </div>
                     </div>
                   ))}
@@ -1965,7 +2851,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 <div className="grid grid-cols-3 gap-2">
                   {node.content.upscaledImages.slice(0, 6).map((img: string, idx: number) => (
                     <div key={idx} className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-yellow-500/50 group">
-                      <img src={getOptimizedImageUrl(img)} alt={`Upscaled ${idx + 1}`} className="w-full h-full object-cover" />
+                      <img
+                        src={getOptimizedImageUrl(img)}
+                        alt={`Upscaled ${idx + 1}`}
+                        className="w-full h-full object-cover cursor-pointer"
+                        
+                      />
                       <div className="absolute top-1 left-1 bg-yellow-500 text-black text-[8px] font-black px-1.5 py-0.5 rounded">
                         {node.content.scale}x HD
                       </div>
@@ -2009,7 +2900,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 <div className="grid grid-cols-3 gap-2">
                   {node.content.inputImages.slice(0, 6).map((img: string, idx: number) => (
                     <div key={idx} className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-800 group">
-                      <img src={getOptimizedImageUrl(img)} alt={`Input ${idx + 1}`} className="w-full h-full object-cover" />
+                      <img
+                        src={getOptimizedImageUrl(img)}
+                        alt={`Input ${idx + 1}`}
+                        className="w-full h-full object-cover cursor-pointer"
+                        
+                      />
                       <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                         <button
                           onClick={() => onImageClick(img)}
@@ -2095,7 +2991,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 <div className="grid grid-cols-3 gap-2">
                   {node.content.downloadedImages.slice(0, 6).map((img: string, idx: number) => (
                     <div key={idx} className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-purple-500/30 group">
-                      <img src={getOptimizedImageUrl(img)} alt={`Downloaded ${idx + 1}`} className="w-full h-full object-cover" />
+                      <img
+                        src={getOptimizedImageUrl(img)}
+                        alt={`Downloaded ${idx + 1}`}
+                        className="w-full h-full object-cover cursor-pointer"
+                        
+                      />
                       <div className="absolute top-1 right-1 bg-purple-500 text-white text-[8px] px-1.5 py-0.5 rounded font-bold">
                         JPG
                       </div>
@@ -2235,8 +3136,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
             {isProcessing && (
               <div className="flex flex-col items-center justify-center gap-2 py-6 bg-emerald-500/10 border border-emerald-500/20 rounded-lg">
-                <Loader2 className="animate-spin text-emerald-500 w-6 h-6" />
-                <span className="text-xs text-emerald-400 font-bold">AI 正在生成视频...</span>
+                <ProgressIndicator
+                  progressInfo={node.progressInfo}
+                  defaultMessage="AI 正在生成视频"
+                  color="emerald"
+                />
                 <span className="text-[10px] text-gray-500">
                   这可能需要几分钟时间
                 </span>
@@ -2253,6 +3157,19 @@ const NodeCard: React.FC<NodeCardProps> = ({
             )}
           </div>);
         })()}
+
+        {/* 细节重绘节点（v3.4.0） */}
+        {node.type === NodeType.DETAIL_REFINE && (
+          <DetailRefineNodeWrapper
+            node={node}
+            onUpdateContent={onUpdateContent}
+            onStatusChange={(status) => {
+              // 更新节点状态
+              setIsProcessing(status === 'processing');
+            }}
+            onImageClick={onImageClick} // ✨ 传递图片点击放大回调
+          />
+        )}
       </div>
 
       {/* Optimization Tooltip */}
@@ -2318,9 +3235,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
           width: `${nodeSize.width}px`, // 跟随节点宽度
           zIndex: showParams ? 200 : 50, // 显示时确保可交互
         }}
-        onMouseDown={handleParamsInteraction}
-        onClick={handleParamsInteraction}
-        onKeyDown={handleParamsInteraction}
+        onMouseDown={(e) => handleParamsInteraction(e)}
+        onClick={(e) => handleParamsInteraction(e)}
+        onKeyDown={(e) => handleParamsInteraction(e)}
       >
           {/* 根据节点类型显示不同的参数配置内容 */}
           {node.type === NodeType.SCRIPT && (
@@ -2342,6 +3259,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       onUpdateContent({ name: e.target.value });
                       handleParamsInteraction();
                     }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
                     onWheel={(e) => e.stopPropagation()}
                   />
                 </div>
@@ -2354,6 +3273,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       onUpdateContent({ style: e.target.value });
                       handleParamsInteraction();
                     }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
                   >
                     {STYLES.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
                   </select>
@@ -2368,6 +3289,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       onUpdateContent({ aspectRatio: e.target.value });
                       handleParamsInteraction();
                     }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
                   >
                     <option value="16:9">16:9 (横屏)</option>
                     <option value="9:16">9:16 (竖屏)</option>
@@ -2386,6 +3309,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ model: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   {IMAGE_MODELS.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
                 </select>
@@ -2444,6 +3369,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ userNote: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                   onWheel={(e) => e.stopPropagation()}
                 />
               </div>
@@ -2457,6 +3384,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ model: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   {IMAGE_MODELS.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
                 </select>
@@ -2471,6 +3400,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ aspectRatio: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   <option value="16:9">16:9 横屏</option>
                   <option value="9:16">9:16 竖屏</option>
@@ -2495,6 +3426,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       onUpdateContent({ cameraAngle: e.target.value });
                       handleParamsInteraction();
                     }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
                   >
                     {CAMERA_ANGLES.map(a => <option key={a.value} value={a.value}>{a.label}</option>)}
                   </select>
@@ -2508,6 +3441,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       onUpdateContent({ shotSize: e.target.value });
                       handleParamsInteraction();
                     }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
                   >
                     {SHOT_SIZES.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
                   </select>
@@ -2523,6 +3458,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ model: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   {IMAGE_MODELS.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
                 </select>
@@ -2544,6 +3481,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ model: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   {IMAGE_MODELS.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
                 </select>
@@ -2558,11 +3497,29 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ aspectRatio: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   <option value="16:9">16:9 横屏</option>
                   <option value="9:16">9:16 竖屏</option>
                   <option value="1:1">1:1 正方形</option>
                 </select>
+              </div>
+
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>补充说明</label>
+                <textarea
+                  className={`${FORM_STYLES.textarea} h-20`}
+                  placeholder="描述分镜要求。为避免人物崩坏，请详细描述角色特征，如：保持角色XXX的圆脸/方脸、大眼睛/小眼睛、黑色短发/长发、蓝色西装/粉色长裙严格一致，禁止五官变形。"
+                  value={node.content.userNote || ''}
+                  onChange={(e) => {
+                    onUpdateContent({ userNote: e.target.value });
+                    handleParamsInteraction();
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                />
               </div>
 
               <EditPromptButton onClick={handleOpenPromptEditor} />
@@ -2573,6 +3530,30 @@ const NodeCard: React.FC<NodeCardProps> = ({
           {node.type === NodeType.SUPER_RES && (
             <div className="space-y-3">
               <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>画风类型</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.artStyle || '电影概念艺术'}
+                  onChange={(e) => {
+                    onUpdateContent({ artStyle: e.target.value });
+                    handleParamsInteraction();
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="电影概念艺术">🎬 电影概念艺术</option>
+                  <option value="真人写实">📷 真人写实</option>
+                  <option value="日漫">🇯🇵 日漫风格</option>
+                  <option value="韩漫">🇰🇷 韩漫风格</option>
+                  <option value="国漫">🇨🇳 国漫风格</option>
+                  <option value="皮克斯">🎨 皮克斯3D</option>
+                  <option value="美漫">🦸 美漫风格</option>
+                  <option value="水彩插画">🖌️ 水彩插画</option>
+                  <option value="油画">🎨 油画风格</option>
+                </select>
+              </div>
+
+              <div className={FORM_STYLES.fieldWrapper}>
                 <label className={FORM_STYLES.label}>超分倍率</label>
                 <select
                   className={FORM_STYLES.select}
@@ -2581,6 +3562,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ scale: parseInt(e.target.value) });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   <option value={2}>2x 超分</option>
                   <option value={4}>4x 超分</option>
@@ -2597,6 +3580,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ userNote: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                   onWheel={(e) => e.stopPropagation()}
                 />
               </div>
@@ -2648,6 +3633,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ manualUrls: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                   onWheel={(e) => e.stopPropagation()}
                 />
                 <div className="text-[9px] text-gray-500">
@@ -2696,7 +3683,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
                         setUploadProgress(progress);
                       });
 
+                      // 🔧 保留其他字段
                       onUpdateContent({
+                        ...node.content,
                         downloadedImages: compressedImages,
                         image: compressedImages[0], // 第一张作为主输出
                         successCount: compressedImages.length,
@@ -2719,6 +3708,105 @@ const NodeCard: React.FC<NodeCardProps> = ({
             </div>
           )}
 
+          {node.type === NodeType.DETAIL_REFINE && (
+            <div className="space-y-3">
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>修复强度</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.intensity || 'medium'}
+                  onChange={(e) => {
+                    onUpdateContent({ intensity: e.target.value });
+                    handleParamsInteraction();
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="light">轻度修复 (去噪0.3)</option>
+                  <option value="medium">中度修复 (去噪0.5)</option>
+                  <option value="heavy">重度修复 (去噪0.7)</option>
+                </select>
+                <div className="text-[9px] text-gray-500 mt-1">
+                  {node.content.intensity === 'light' && '适合轻微瑕疵'}
+                  {node.content.intensity === 'medium' && '适合常见瑕疵问题'}
+                  {node.content.intensity === 'heavy' && '适合严重画质问题'}
+                </div>
+              </div>
+
+              {/* ✨ 正向提示词 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>正向提示词</label>
+                <textarea
+                  className="w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-violet-500 resize-none"
+                  rows={3}
+                  placeholder="例如：丰富的细节，8k，细节明确，高清，精致"
+                  value={node.content.positivePrompt || ''}
+                  onChange={(e) => {
+                    onUpdateContent({ positivePrompt: e.target.value });
+                    handleParamsInteraction();
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                />
+                <div className="text-[9px] text-gray-500 mt-1">
+                  描述你希望修复后的图片效果（留空则使用默认）
+                </div>
+              </div>
+
+              {/* ✨ 负向提示词 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>负向提示词</label>
+                <textarea
+                  className="w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-violet-500 resize-none"
+                  rows={2}
+                  placeholder="例如：丑陋的，残缺的，低质量，模糊"
+                  value={node.content.negativePrompt || ''}
+                  onChange={(e) => {
+                    onUpdateContent({ negativePrompt: e.target.value });
+                    handleParamsInteraction();
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                />
+                <div className="text-[9px] text-gray-500 mt-1">
+                  描述你不想要的画面效果（留空则使用默认）
+                </div>
+              </div>
+
+              <div className="p-3 bg-gray-800/50 rounded-lg text-[10px] text-gray-400 leading-relaxed">
+                <div className="font-bold text-yellow-400 mb-1">💡 使用说明：</div>
+                <div className="space-y-0.5 ml-1">
+                  <div>• 基于 WAN 2.2 超强细节重绘工作流</div>
+                  <div>• 支持自定义提示词控制修复效果</div>
+                  <div>• 自动2倍超分辨率放大</div>
+                  <div>• 建议从轻度开始尝试</div>
+                </div>
+              </div>
+
+              <GenerateButton
+                label="开始修复"
+                disabled={isProcessing || (() => {
+                  // 检查是否有输入图片：已保存的 inputImage 或上游节点的图片
+                  if (node.content.inputImage) return false;
+
+                  // 检查上游节点是否有图片
+                  const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+                  const hasUpstreamImage = upstreamNodes.some(n =>
+                    n.content.image ||
+                    n.content.uploadedUrls?.length > 0 ||
+                    n.content.outputImage
+                  );
+
+                  return !hasUpstreamImage; // 如果没有上游图片，则禁用按钮
+                })()}
+                onClick={handleAction}
+                nodeColor={nodeColor}
+              />
+            </div>
+          )}
+
           {node.type === NodeType.VIDEO && (
             <div className="space-y-3">
               <div className={FORM_STYLES.fieldWrapper}>
@@ -2730,6 +3818,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ mode: e.target.value as VideoGenerationMode });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   {VIDEO_MODES.map(mode => {
                     const selectedModel = node.content.model || 'veo3.1-pro';
@@ -2766,6 +3856,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ model: newModel, mode: newMode });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   {VIDEO_MODELS.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
                 </select>
@@ -2780,6 +3872,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ aspectRatio: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   <option value="16:9">16:9 横屏</option>
                   <option value="9:16">9:16 竖屏短剧</option>
@@ -2796,6 +3890,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     onUpdateContent({ cameraMovement: e.target.value });
                     handleParamsInteraction();
                   }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   {CAMERA_MOVEMENTS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
                 </select>
@@ -2951,9 +4047,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 <input
                   type="text"
                   className="w-full bg-gray-900 border border-gray-800 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-green-500"
-                  placeholder="例如：霸道总裁男主"
+                  placeholder="例如:霸道总裁男主"
                   value={templateName}
                   onChange={(e) => setTemplateName(e.target.value)}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
                   onWheel={(e) => e.stopPropagation()}
                   autoFocus
                 />
@@ -3052,6 +4150,30 @@ const NodeCard: React.FC<NodeCardProps> = ({
               </button>
             </div>
 
+            {/* v3.0.5 分镜展开模式: 宫格数量选择器 */}
+            {expandGridCellIndex !== null && (
+              <div className="mb-4 p-4 bg-purple-500/10 border border-purple-500/30 rounded-xl">
+                <div className="flex items-center gap-3 mb-3">
+                  <div className="w-2 h-2 bg-purple-500 rounded-full animate-pulse"></div>
+                  <span className="text-sm text-purple-400 font-bold">分镜展开模式</span>
+                  <span className="text-xs text-gray-500">第 {expandGridCellIndex} 格</span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <label className="text-xs text-gray-400 font-bold">宫格数量:</label>
+                  <select
+                    className="flex-1 bg-gray-900 border border-purple-500/50 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                    value={expandGridCount}
+                    onChange={(e) => setExpandGridCount(Number(e.target.value) as 4 | 9)}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <option value={4}>4宫格 (2×2)</option>
+                    <option value={9}>9宫格 (3×3)</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
             <div className="flex-1 overflow-y-auto mb-4 space-y-4">
               {/* 上游提示词显示区域 */}
               {upstreamPrompts.length > 0 && (
@@ -3082,6 +4204,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 placeholder="在此输入或编辑提示词内容..."
                 value={editingPrompt}
                 onChange={(e) => setEditingPrompt(e.target.value)}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
                 onWheel={(e) => e.stopPropagation()}
                 autoFocus
               />
@@ -3119,6 +4243,12 @@ export default React.memo(NodeCard, (prevProps, nextProps) => {
   // 如果节点 ID 不同，肯定要重渲染
   if (prevProps.node.id !== nextProps.node.id) return false;
 
+  // 🔢 版本号变化 → 重渲染（强制更新机制）
+  if (prevProps.node.version !== nextProps.node.version) {
+    console.log(`🔄 [版本更新] 节点 ${prevProps.node.id} 版本变化: ${prevProps.node.version} → ${nextProps.node.version}`);
+    return false;
+  }
+
   // 位置改变 → 重渲染
   if (prevProps.node.position.x !== nextProps.node.position.x ||
       prevProps.node.position.y !== nextProps.node.position.y) {
@@ -3142,20 +4272,25 @@ export default React.memo(NodeCard, (prevProps, nextProps) => {
     return false;
   }
 
-  // **关键**：深度比较 content 的关键字段，而不是引用
-  // 图片变化 → 重渲染
-  if (prevProps.node.content?.image !== nextProps.node.content?.image) {
+  // **关键**：比较整个 content 对象的引用
+  // updateNodeContent 每次都创建新对象，所以引用比较能检测所有字段变化
+  if (prevProps.node.content !== nextProps.node.content) {
     return false;
   }
 
-  // 提示词变化 → 重渲染
-  if (prevProps.node.content?.prompt !== nextProps.node.content?.prompt) {
+  // 🔗 连接关系变化 → 重渲染（影响缩略图预览）
+  if (prevProps.node.inputIds?.length !== nextProps.node.inputIds?.length ||
+      prevProps.node.outputIds?.length !== nextProps.node.outputIds?.length) {
     return false;
   }
 
-  // 视频变化 → 重渲染
-  if (prevProps.node.content?.videos?.length !== nextProps.node.content?.videos?.length) {
-    return false;
+  // 检查 inputIds 数组内容是否变化
+  if (prevProps.node.inputIds && nextProps.node.inputIds) {
+    const prevInputs = [...prevProps.node.inputIds].sort().join(',');
+    const nextInputs = [...nextProps.node.inputIds].sort().join(',');
+    if (prevInputs !== nextInputs) {
+      return false;
+    }
   }
 
   // 输入节点数量变化 → 重渲染（影响预览图）
