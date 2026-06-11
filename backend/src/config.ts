@@ -41,7 +41,27 @@ interface Config {
     serverUrl: string;
     batchUrl: string;
   };
+  runningHub?: {
+    apiKey: string;
+    baseUrl: string;
+    workflowId: string;
+  };
+  runningHubKeys?: string[];
+  cos: {
+    secretId: string;
+    secretKey: string;
+    bucket: string;
+    region: string;
+  };
+  sms: {
+    secretId: string;
+    secretKey: string;
+    sdkAppId: string;
+    signName: string;
+    templateId: string;
+  };
   newUserBonusPoints: number;
+  registerBonusPoints: number;
   rateLimit: {
     windowMs: number;
     max: number;
@@ -80,7 +100,7 @@ export const config: Config = {
     },
     minimax: {
       apiKey: process.env.MINIMAX_API_KEY || '',
-      baseURL: process.env.MINIMAX_BASE_URL || 'https://api.minimaxi.chat/v1/video_generation',
+      baseURL: process.env.MINIMAX_BASE_URL || 'https://api.minimaxi.com/v1/video_generation',
     },
     pollo: {
       apiKey: process.env.POLLO_API_KEY || '',
@@ -89,11 +109,39 @@ export const config: Config = {
   },
 
   upload: {
-    serverUrl: process.env.UPLOAD_SERVER_URL || 'https://juxian12345.cn/api/upload/image',
-    batchUrl: process.env.UPLOAD_SERVER_BATCH_URL || 'https://juxian12345.cn/api/upload/images',
+    serverUrl: process.env.UPLOAD_SERVER_URL || 'https://juxian12345.cn/api/upload/base64',
+    batchUrl: process.env.UPLOAD_SERVER_BATCH_URL || 'https://juxian12345.cn/api/upload/batch-base64',
+  },
+
+  runningHub: process.env.RUNNINGHUB_API_KEY ? {
+    apiKey: process.env.RUNNINGHUB_API_KEY,
+    baseUrl: process.env.RUNNINGHUB_BASE_URL || 'https://www.runninghub.cn',
+    workflowId: process.env.RUNNINGHUB_WORKFLOW_ID || '',
+  } : undefined,
+
+  runningHubKeys: process.env.RUNNINGHUB_API_KEYS
+    ? process.env.RUNNINGHUB_API_KEYS.split(',').map(k => k.trim()).filter(k => k)
+    : process.env.RUNNINGHUB_API_KEY
+      ? [process.env.RUNNINGHUB_API_KEY]
+      : [],
+
+  cos: {
+    secretId: process.env.COS_SECRET_ID || '',
+    secretKey: process.env.COS_SECRET_KEY || '',
+    bucket: process.env.COS_BUCKET || '',
+    region: process.env.COS_REGION || 'ap-shanghai',
+  },
+
+  sms: {
+    secretId: process.env.SMS_SECRET_ID || '',
+    secretKey: process.env.SMS_SECRET_KEY || '',
+    sdkAppId: process.env.SMS_SDK_APP_ID || '',
+    signName: process.env.SMS_SIGN_NAME || '微影物语',
+    templateId: process.env.SMS_TEMPLATE_ID || '1110',
   },
 
   newUserBonusPoints: parseInt(process.env.NEW_USER_BONUS_POINTS || '100', 10),
+  registerBonusPoints: parseInt(process.env.REGISTER_BONUS_POINTS || '2000', 10),
 
   rateLimit: {
     windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10), // 15 minutes
@@ -102,3 +150,5 @@ export const config: Config = {
 
   nodeEnv: process.env.NODE_ENV || 'development',
 };
+
+export default config;

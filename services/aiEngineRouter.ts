@@ -7,7 +7,6 @@ import { AIEngineInterface } from './aiEngineInterface';
 import { KegeAIEngine } from './engines/kegeaiEngine';
 import { VolcanoEngine } from './engines/volcanoEngine';
 import { MiniMaxEngine } from './engines/minimaxEngine';
-import { PolloEngine } from './engines/polloEngine';
 import { MODEL_MAPPING, EngineName, ModelName, ImageGenerationParams, VideoGenerationParams } from './apiConfig';
 
 export class AIEngineRouter {
@@ -18,7 +17,6 @@ export class AIEngineRouter {
     this.engines.set('kegeai', new KegeAIEngine());
     this.engines.set('volcano', new VolcanoEngine());
     this.engines.set('minimax', new MiniMaxEngine());
-    this.engines.set('pollo', new PolloEngine());
   }
 
   /**
@@ -152,5 +150,13 @@ export class AIEngineRouter {
   }
 }
 
-// 导出全局单例
-export const aiRouter = new AIEngineRouter();
+// 导出全局单例（懒初始化，避免模块循环依赖导致 TDZ 错误）
+let _aiRouter: AIEngineRouter | null = null;
+export const aiRouter = new Proxy({} as AIEngineRouter, {
+  get(_target, prop) {
+    if (!_aiRouter) {
+      _aiRouter = new AIEngineRouter();
+    }
+    return (_aiRouter as any)[prop];
+  }
+});

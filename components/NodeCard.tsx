@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { NodeData, NodeType, StyleType, EngineType, VideoGenerationMode, MaterialItem, Connection } from '../types';
+import { NodeData, NodeType, StyleType, EngineType, VideoGenerationMode, MaterialItem, Connection, BlendImage } from '../types';
 import {
   X,
   Settings2,
@@ -22,13 +22,22 @@ import {
   ChevronDown,
   ChevronUp,
   Sparkles,
-  Copy
+  Copy,
+  RotateCcw
 } from 'lucide-react';
-import { analyzeScript, generateImagePrompt, generateImage, optimizePrompt, generateBlendPrompt, generateBlendImage, generateDirectorPrompt, generateDirectorImage, generateStoryboardPrompt, generateStoryboardImage, upscaleImage, uploadImage, generateVideoPrompt, generateVideo } from '../services/geminiService';
+import { analyzeScript, generateImagePrompt, generateImage, optimizePrompt, generateBlendPrompt, generateBlendImage, generateDirectorPrompt, generateDirectorImage, generateStoryboardPrompt, generateStoryboardImage, upscaleImage, upscaleImageWithVolcano, uploadImage, generateVideoPrompt, generateVideo } from '../services/geminiService';
+
+import { hasSeedancePermission, getCurrentUser, UserInfo } from '../services/authService';
 import { STYLES, ENGINES, CAMERA_ANGLES, SHOT_SIZES, ANGLE_EN_MAP, SHOT_SIZE_EN_MAP, IMAGE_MODELS, VIDEO_MODELS, VIDEO_MODES, MODEL_MODE_SUPPORT, CAMERA_MOVEMENTS } from '../constants';
 import { base64ToBlobUrl, revokeBlobUrl, isBase64Image } from '../utils/imageUtils';
 import { taskQueue } from '../services/queue/TaskQueueManager';
+import { autoSaveGeneratedMedia } from '../services/autoSaveService';
 import { DetailRefineNodeWrapper } from './DetailRefineNodeWrapper';
+import { MultiAngleNode } from './nodes/MultiAngleNode';
+import { ImageAnnotationEditor } from './ImageAnnotationEditor';
+import { BlendNodeOutput, BlendNodeParams } from './nodes/BlendNode';
+import { PositionControlNode } from './nodes/PositionControlNode';
+import { getDynamicPrice, getDynamicPriceSync } from '../services/pricingService';
 
 interface MaterialPanelData {
   id: string;
@@ -60,6 +69,7 @@ interface NodeCardProps {
   allNodes: NodeData[];
   connections: Connection[]; // ✨ 新增：所有连接数据，用于获取 imageIndex
   onConsumePoints: (amount: number, description?: string) => Promise<boolean>;
+  onRefundPoints: (amount: number, description?: string) => Promise<void>;
   onBatchAddNodes?: (characters: any[], scenes: any[], basePos: {x: number, y: number}) => void;
   onContextMenu: (e: React.MouseEvent, nodeId: string) => void;
   onImageClick: (imageUrl: string) => void;
@@ -71,11 +81,12 @@ interface NodeCardProps {
   onCreateExpandPanel?: (sourceNodeId: string, sourceGridIndex: number, gridCount: 4 | 9, imageUrl: string, prompt: string) => string;
   // v3.0.5 更新展开面板图片回调（用于异步生成）
   onUpdateExpandPanelImage?: (panelId: string, imageUrl: string) => void;
+  user?: UserInfo; // 用户信息，用于权限检查
 }
 
 // 防抖 Hook
 function useDebounce<T extends (...args: any[]) => any>(callback: T, delay: number) {
-  const timeoutRef = useRef<NodeJS.Timeout>();
+  const timeoutRef = useRef<NodeJS.Timeout | null>(null);
 
   return useCallback((...args: Parameters<T>) => {
     if (timeoutRef.current) {
@@ -85,6 +96,50 @@ function useDebounce<T extends (...args: any[]) => any>(callback: T, delay: numb
       callback(...args);
     }, delay);
   }, [callback, delay]);
+}
+
+// 获取节点的有效输出图片：优先返回生成图，没有则返回参考图（仅角色/场景/物品节点）
+function getNodeOutputImage(node: NodeData): string | undefined {
+  if (node.content.image) return node.content.image;
+  if ((node.type === NodeType.CHARACTER || node.type === NodeType.SCENE || node.type === NodeType.ITEM) && node.content.referenceImage) {
+    return node.content.referenceImage;
+  }
+  // 3D 站位控制节点：导出视角图作为对外输出
+  if (node.type === NodeType.POSITION_CONTROL && node.content.exports?.currentViewImage) {
+    const v = node.content.exports.currentViewImage;
+    return `data:${v.mimeType};base64,${v.data}`;
+  }
+  return undefined;
+}
+
+// 将比例字符串（如 '9:16'、'16:9'）转换为 CSS aspectRatio 值
+// 兼容 '1536x1024'、'1024x1536' 等像素尺寸
+function parseAspectRatio(ratio: string | undefined | null): string {
+  if (!ratio || typeof ratio !== 'string') return '16 / 9';
+  // 支持 '16:9' 格式
+  if (ratio.includes(':')) {
+    const [w, h] = ratio.split(':').map(s => Number(s.trim()));
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return `${w} / ${h}`;
+    }
+  }
+  // 支持 '1536x1024' 格式
+  if (ratio.includes('x')) {
+    const [w, h] = ratio.split('x').map(s => Number(s.trim()));
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return `${w} / ${h}`;
+    }
+  }
+  return '16 / 9';
+}
+
+// 从节点内容中读取比例（兼容 aspectRatio、ratio、resolution 等字段）
+function getNodeAspectRatio(node: NodeData): string {
+  const c = node.content || {};
+  // 优先级：显式 aspectRatio > ratio > videoRatio > resolution（像素）
+  return parseAspectRatio(
+    c.aspectRatio || c.ratio || c.videoRatio || c.resolution || '16:9'
+  );
 }
 
 // 样式常量
@@ -170,7 +225,7 @@ const GenerateButton: React.FC<{
     className={`w-full flex items-center justify-center gap-2 px-6 py-2 rounded-full text-xs font-black uppercase tracking-widest transition-all active:scale-95 shadow-lg ${
       disabled
         ? 'bg-gray-800 text-gray-500 cursor-not-allowed'
-        : `bg-${nodeColor}-600/20 text-${nodeColor}-400 border border-${nodeColor}-500/40 hover:bg-${nodeColor}-600/30 hover:border-${nodeColor}-500`
+        : `bg-${nodeColor}-600/80 text-white border border-${nodeColor}-400 hover:bg-${nodeColor}-600 hover:border-${nodeColor}-300`
     }`}
   >
     {disabled ? <Loader2 size={12} className="animate-spin" /> : <Zap size={12} />}
@@ -253,6 +308,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
   allNodes,
   connections, // ✨ 新增：连接数据
   onConsumePoints,
+  onRefundPoints,
   onBatchAddNodes,
   onContextMenu,
   onImageClick,
@@ -261,7 +317,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
   scale,
   materialPanels,
   onCreateExpandPanel, // v3.0.5
-  onUpdateExpandPanelImage // v3.0.5 异步更新图片
+  onUpdateExpandPanelImage, // v3.0.5 异步更新图片
+  user // 用户信息
 }) => {
   // 防抖包装 onUpdateContent（300ms延迟）
   const debouncedUpdateContent = useDebounce(onUpdateContent, 300);
@@ -287,6 +344,14 @@ const NodeCard: React.FC<NodeCardProps> = ({
   const onUpdatePositionRef = useRef(onUpdatePosition);
   const onUpdateSizeRef = useRef(onUpdateSize);
   const scaleRef = useRef(scale);
+
+  // ========== 组件挂载状态标记，用于清理 setInterval ==========
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // 每次渲染更新 ref，确保闭包内使用的是最新值
   useEffect(() => {
@@ -325,6 +390,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
   }, [isProcessing, node.progressInfo?.startTime]);
 
   // ========== v3.2.0 定期更新任务统计（仅分镜节点）==========
+  // ⚠️ 已禁用自动轮询（降低API请求频率，避免429错误）
+  // 如需查看任务统计，请手动刷新或使用任务管理抽屉
   useEffect(() => {
     if (node.type !== NodeType.STORYBOARD) return;
 
@@ -340,10 +407,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
     // 立即更新一次
     updateTaskStats();
 
-    // 每 2 秒更新一次
-    const timer = setInterval(updateTaskStats, 2000);
-
-    return () => clearInterval(timer);
+    // ❌ 已禁用自动轮询（原：每 2 秒更新一次）
+    // const timer = setInterval(updateTaskStats, 2000);
+    // return () => clearInterval(timer);
   }, [node.id, node.type]);
 
   // 模板管理状态
@@ -357,27 +423,38 @@ const NodeCard: React.FC<NodeCardProps> = ({
   // Blob URL 管理（用于清理内存 + 缓存）
   const blobUrlCacheRef = useRef<Map<string, string>>(new Map());
 
-  // 优化图片 URL（将 base64 转为 blob URL，带缓存）
+  // 优化图片 URL（将 base64 转为 blob URL，外部图片使用后端代理解决CORS）
   const getOptimizedImageUrl = useCallback((url: string | null | undefined): string => {
     if (!url) return '';
 
-    // 如果已经是 http/https/blob URL，直接返回
-    if (!isBase64Image(url)) {
-      return url;
+    // 外部 HTTP(S) 图片：使用后端代理解决 CORS 问题
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      // 本地部署的图片不需要代理
+      if (url.includes(window.location.hostname) || url.includes('localhost')) {
+        return url;
+      }
+      // 其他外部图片都通过代理
+      return `/api/proxy/image?url=${encodeURIComponent(url)}`;
     }
 
-    // 检查缓存
-    if (blobUrlCacheRef.current.has(url)) {
-      return blobUrlCacheRef.current.get(url)!;
+    // 如果是 Base64 图片，转换为 blob URL
+    if (isBase64Image(url)) {
+      // 检查缓存
+      if (blobUrlCacheRef.current.has(url)) {
+        return blobUrlCacheRef.current.get(url)!;
+      }
+
+      // 转换为 blob URL 并缓存
+      const blobUrl = base64ToBlobUrl(url);
+      if (blobUrl.startsWith('blob:')) {
+        blobUrlCacheRef.current.set(url, blobUrl);
+      }
+
+      return blobUrl;
     }
 
-    // 转换为 blob URL 并缓存
-    const blobUrl = base64ToBlobUrl(url);
-    if (blobUrl.startsWith('blob:')) {
-      blobUrlCacheRef.current.set(url, blobUrl);
-    }
-
-    return blobUrl;
+    // 其他格式（blob URL等）直接返回
+    return url;
   }, []);
 
   // 组件卸载时清理所有 blob URL
@@ -448,11 +525,76 @@ const NodeCard: React.FC<NodeCardProps> = ({
   const [editingPrompt, setEditingPrompt] = useState('');
   const [upstreamPrompts, setUpstreamPrompts] = useState<Array<{ nodeName: string; prompt: string }>>([]);
 
+  // 地表最强节点独立提示词编辑窗口状态
+  const [showSeedancePromptEditor, setShowSeedancePromptEditor] = useState(false);
+  const [seedanceEditingPrompt, setSeedanceEditingPrompt] = useState('');
+  const [cursorPosition, setCursorPosition] = useState(0);
+  const seedanceTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const seedancePromptEditorScrollRef = useRef<HTMLDivElement>(null);
+  const [showZiyouPromptEditor, setShowZiyouPromptEditor] = useState(false);
+  const [ziyouEditingPrompt, setZiyouEditingPrompt] = useState('');
+  const [ziyouCursorPosition, setZiyouCursorPosition] = useState(0);
+  const ziyouTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const ziyouPromptEditorScrollRef = useRef<HTMLDivElement>(null);
+
   // v3.0.5 分镜展开模式状态
   const [expandGridCellIndex, setExpandGridCellIndex] = useState<number | null>(null);
   const [expandGridCount, setExpandGridCount] = useState<4 | 9>(9);
 
-  // ESC键关闭提示词编辑窗口
+  // 标注编辑器状态
+  const [showAnnotationEditor, setShowAnnotationEditor] = useState(false);
+  const [annotationImageUrl, setAnnotationImageUrl] = useState('');
+  const [annotationImageIndex, setAnnotationImageIndex] = useState<number | null>(null);
+  const [annotationImageSource, setAnnotationImageSource] = useState<'seedance' | 'ziyou' | 'blend' | null>(null);
+
+  // 拦截提示词编辑窗口的快捷键和右键，阻止传递到画布
+  useEffect(() => {
+    const isPromptEditorOpen = () => showPromptEditor || showSeedancePromptEditor || showZiyouPromptEditor;
+
+    const handleKeyDownCapture = (e: KeyboardEvent) => {
+      if (!isPromptEditorOpen()) return;
+      // 如果焦点在编辑器的 textarea 内，允许默认行为（撤销/粘贴等）但阻止事件冒泡到画布
+      const target = e.target as HTMLElement;
+      const isInsideEditor = target.tagName === 'TEXTAREA' || target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.closest('[role="dialog"]');
+      if (isInsideEditor && (e.ctrlKey || e.metaKey)) {
+        // 在编辑器内部，只阻止冒泡，不阻止默认行为（让 textarea 自己的 Ctrl+Z 生效）
+        e.stopPropagation();
+        return;
+      }
+      // 在编辑器外部区域（遮罩层），阻止所有 Ctrl 快捷键
+      if (e.ctrlKey || e.metaKey) {
+        const key = e.key.toLowerCase();
+        if (['z', 'y', 's', 'a', 'c', 'x', 'v', 'r', 'f', 'g', 'h', 't', 'd', 'w', 'n', 'p', 'o', 'k', 'l', 'u', 'i', 'm', 'b', 'j'].includes(key)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }
+      // 单独处理 Escape 关闭当前编辑器
+      if (e.key === 'Escape') {
+        if (showPromptEditor) setShowPromptEditor(false);
+        else if (showSeedancePromptEditor) setShowSeedancePromptEditor(false);
+        else if (showZiyouPromptEditor) setShowZiyouPromptEditor(false);
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    const handleContextMenuCapture = (e: MouseEvent) => {
+      if (!isPromptEditorOpen()) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
+    document.addEventListener('keydown', handleKeyDownCapture, true);
+    document.addEventListener('contextmenu', handleContextMenuCapture, true);
+
+    return () => {
+      document.removeEventListener('keydown', handleKeyDownCapture, true);
+      document.removeEventListener('contextmenu', handleContextMenuCapture, true);
+    };
+  }, [showPromptEditor, showSeedancePromptEditor, showZiyouPromptEditor]);
+
+  // ESC键关闭提示词编辑窗口（保留作为备用）
   useEffect(() => {
     const handleEscKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && showPromptEditor) {
@@ -473,31 +615,33 @@ const NodeCard: React.FC<NodeCardProps> = ({
   const handleOpenPromptEditor = () => {
     console.log('打开提示词编辑窗口, 节点类型:', node.type);
 
-    // 获取上游节点的提示词
-    const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+    // 获取上游节点的提示词（分镜节点不接受上游提示词）
     const upstreamPromptsList: Array<{ nodeName: string; prompt: string }> = [];
 
-    upstreamNodes.forEach(upstreamNode => {
-      const prompt = upstreamNode.content.prompt || '';
-      if (prompt) {
-        const nodeName = upstreamNode.content.name ||
-                        (upstreamNode.type === NodeType.CHARACTER ? '角色' :
-                         upstreamNode.type === NodeType.SCENE ? '场景' :
-                         upstreamNode.type === NodeType.BLEND ? '溶图' :
-                         upstreamNode.type === NodeType.DIRECTOR ? '导演工作台' :
-                         upstreamNode.type === NodeType.STORYBOARD ? '分镜' : '节点');
-        upstreamPromptsList.push({
-          nodeName: nodeName,
-          prompt: prompt
-        });
-      }
-    });
+    if (node.type !== NodeType.STORYBOARD) {
+      const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+
+      upstreamNodes.forEach(upstreamNode => {
+        const prompt = upstreamNode.content.prompt || '';
+        if (prompt) {
+          const nodeName = upstreamNode.content.name ||
+                          (upstreamNode.type === NodeType.CHARACTER ? '角色' :
+                           upstreamNode.type === NodeType.SCENE ? '场景' :
+                           upstreamNode.type === NodeType.BLEND ? '溶图' :
+                           upstreamNode.type === NodeType.STORYBOARD ? '分镜' : '节点');
+          upstreamPromptsList.push({
+            nodeName: nodeName,
+            prompt: prompt
+          });
+        }
+      });
+    }
 
     setUpstreamPrompts(upstreamPromptsList);
 
     // 根据节点类型获取当前提示词
     let currentPrompt = '';
-    if (node.type === NodeType.CHARACTER || node.type === NodeType.SCENE || node.type === NodeType.BLEND || node.type === NodeType.DIRECTOR || node.type === NodeType.STORYBOARD || node.type === NodeType.VIDEO) {
+    if (node.type === NodeType.CHARACTER || node.type === NodeType.SCENE || node.type === NodeType.BLEND || node.type === NodeType.STORYBOARD || node.type === NodeType.VIDEO) {
       // 这些节点编辑生成后的完整提示词
       currentPrompt = node.content.prompt || '';
     }
@@ -518,7 +662,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
       try {
         // 扣除点数
-        const success = await onConsumePoints(10, `分镜展开第${expandGridCellIndex}格`);
+        const expandPoints = await getDynamicPrice('storyboard_expand');
+        const success = await onConsumePoints(expandPoints, `分镜展开第${expandGridCellIndex}格`);
         if (!success) {
           setShowPromptEditor(false);
           setExpandGridCellIndex(null);
@@ -588,14 +733,14 @@ const NodeCard: React.FC<NodeCardProps> = ({
               宫格数: expandGridCount,
               提示词长度: fullPrompt.length,
               参考图大小: singleCellImage.length,
-              模型: node.content.model || 'gemini-3-pro-image-preview'
+              模型: node.content.model || 'gpt-image-2'
             });
 
             // 使用切割后的单张图片作为参考图生成新的宫格图
-            const model = node.content.model || 'gemini-3-pro-image-preview';
+            const model = node.content.model || 'gpt-image-2';
             const expandedImage = await generateStoryboardImage(
               fullPrompt, // ✅ 使用完整提示词，明确告知宫格数量
-              singleCellImage, // ✅ 使用切割后的单张图片
+              [singleCellImage], // ✅ 使用切割后的单张图片（数组）
               node.content.aspectRatio || '16:9',
               model
             );
@@ -628,7 +773,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
     }
 
     // 普通模式:保存提示词
-    if (node.type === NodeType.CHARACTER || node.type === NodeType.SCENE || node.type === NodeType.BLEND || node.type === NodeType.DIRECTOR || node.type === NodeType.STORYBOARD || node.type === NodeType.VIDEO) {
+    if (node.type === NodeType.CHARACTER || node.type === NodeType.SCENE || node.type === NodeType.BLEND || node.type === NodeType.STORYBOARD || node.type === NodeType.VIDEO) {
       onUpdateContent({ prompt: editingPrompt });
     }
     setShowPromptEditor(false);
@@ -676,8 +821,6 @@ const NodeCard: React.FC<NodeCardProps> = ({
       content = node.content.prompt || '';
     } else if (node.type === NodeType.BLEND || node.type === NodeType.STORYBOARD || node.type === NodeType.VIDEO) {
       content = node.content.userNote || '';
-    } else if (node.type === NodeType.DIRECTOR) {
-      content = node.content.prompt || '';
     }
 
     if (!content.trim()) {
@@ -701,8 +844,6 @@ const NodeCard: React.FC<NodeCardProps> = ({
       onUpdateContent({ prompt: template.content });
     } else if (node.type === NodeType.BLEND || node.type === NodeType.STORYBOARD || node.type === NodeType.VIDEO) {
       onUpdateContent({ userNote: template.content });
-    } else if (node.type === NodeType.DIRECTOR) {
-      onUpdateContent({ prompt: template.content });
     }
 
     setShowLoadTemplate(false);
@@ -715,49 +856,109 @@ const NodeCard: React.FC<NodeCardProps> = ({
     gridCols: number = 3,
     gridRows: number = 3
   ): Promise<string[]> => {
+    // 将输入统一转换为同源可用的图片源，避开跨域 canvas 污染和浏览器扩展对第三方域的拦截：
+    // - data:/blob: 直接用
+    // - http(s) 远程 URL: 走同源后端代理 /api/proxy/image?url=<encoded>
+    //   后端 axios 拉取原图并回传，响应头设置 ACAO:*，浏览器扩展无法拦截同源请求
+    // - 代理失败再兜底 fetch blob → ObjectURL
+    const toProxyUrl = (src: string): string => `/api/proxy/image?url=${encodeURIComponent(src)}`;
+
+    const resolveSafeImageSrc = async (src: string): Promise<{ src: string; cleanup: () => void }> => {
+      if (!src) return { src, cleanup: () => {} };
+      if (src.startsWith('data:') || src.startsWith('blob:')) {
+        return { src, cleanup: () => {} };
+      }
+      const isHttp = /^https?:\/\//i.test(src);
+      if (isHttp) {
+        // 优先走同源后端代理
+        try {
+          const proxyUrl = toProxyUrl(src);
+          const resp = await fetch(proxyUrl, { mode: 'cors', credentials: 'omit', cache: 'force-cache' });
+          if (!resp.ok) throw new Error(`proxy HTTP ${resp.status}`);
+          const blob = await resp.blob();
+          const objectUrl = URL.createObjectURL(blob);
+          return { src: objectUrl, cleanup: () => URL.revokeObjectURL(objectUrl) };
+        } catch (proxyErr) {
+          console.warn('[cropImageGrid] 同源代理失败，回退直链 fetch:', proxyErr);
+        }
+      }
+      try {
+        const resp = await fetch(src, { mode: 'cors', credentials: 'omit', cache: 'force-cache' });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        return { src: objectUrl, cleanup: () => URL.revokeObjectURL(objectUrl) };
+      } catch (err) {
+        console.warn('[cropImageGrid] fetch blob 失败，回退到直链加载:', err);
+        return { src, cleanup: () => {} };
+      }
+    };
+
+    const { src: safeSrc, cleanup } = await resolveSafeImageSrc(imageUrl);
+
     return new Promise((resolve) => {
       const img = new Image();
       img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve([]);
-          return;
-        }
-
-        const cellWidth = img.width / gridCols;
-        const cellHeight = img.height / gridRows;
-
-        const croppedImages: string[] = [];
-
-        selectedCells.forEach(cellIndex => {
-          // cellIndex: 1-N, 转换为行列坐标
-          const row = Math.floor((cellIndex - 1) / gridCols);
-          const col = (cellIndex - 1) % gridCols;
-
-          canvas.width = cellWidth;
-          canvas.height = cellHeight;
-
-          ctx.clearRect(0, 0, cellWidth, cellHeight);
-          ctx.drawImage(
-            img,
-            col * cellWidth,
-            row * cellHeight,
-            cellWidth,
-            cellHeight,
-            0,
-            0,
-            cellWidth,
-            cellHeight
-          );
-
-          croppedImages.push(canvas.toDataURL('image/png'));
-        });
-
-        resolve(croppedImages);
+      let finished = false;
+      const done = (result: string[]) => {
+        if (finished) return;
+        finished = true;
+        try { cleanup(); } catch {}
+        resolve(result);
       };
-      img.src = imageUrl;
+
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            done([]);
+            return;
+          }
+
+          const cellWidth = img.width / gridCols;
+          const cellHeight = img.height / gridRows;
+
+          const croppedImages: string[] = [];
+
+          selectedCells.forEach(cellIndex => {
+            const row = Math.floor((cellIndex - 1) / gridCols);
+            const col = (cellIndex - 1) % gridCols;
+
+            canvas.width = cellWidth;
+            canvas.height = cellHeight;
+
+            ctx.clearRect(0, 0, cellWidth, cellHeight);
+            ctx.drawImage(
+              img,
+              col * cellWidth,
+              row * cellHeight,
+              cellWidth,
+              cellHeight,
+              0,
+              0,
+              cellWidth,
+              cellHeight
+            );
+
+            croppedImages.push(canvas.toDataURL('image/png'));
+          });
+
+          done(croppedImages);
+        } catch (err) {
+          console.error('[cropImageGrid] 裁切异常（可能是 canvas 跨域污染）:', err);
+          alert('图片裁切失败：图片来源无法跨域读取，请尝试重新生成后再编辑');
+          done([]);
+        }
+      };
+
+      img.onerror = (err) => {
+        console.error('[cropImageGrid] 图片加载失败:', err, 'src=', safeSrc);
+        alert('图片加载失败：请检查网络或重新生成后再编辑');
+        done([]);
+      };
+
+      img.src = safeSrc;
     });
   };
 
@@ -941,6 +1142,176 @@ const NodeCard: React.FC<NodeCardProps> = ({
     };
   }, [nodeSize.width, onUpdateSize]); // 不依赖 nodeSize.height 避免循环
 
+  // ========== ZIYOU_VIDEO 自动恢复轮询（页面刷新后恢复进度） ==========
+  const ziyouPollActiveRef = useRef(false);
+  const sd2PollActiveRef = useRef(false);
+  useEffect(() => {
+    if (
+      node.type !== NodeType.ZIYOU_VIDEO ||
+      node.content.status !== 'processing' ||
+      !node.content.taskId ||
+      ziyouPollActiveRef.current
+    ) return;
+
+    ziyouPollActiveRef.current = true;
+    const taskId = node.content.taskId;
+    const MAX_WAIT_MS = 900 * 1000;
+    const pollStartTime = Date.now();
+
+    // 根据引擎类型判断轮询方式
+    const isSD2 = node.content.sd2Engine === 'sd2';
+
+    // 计算已扣点数（从缓存获取动态价格，此时缓存一定有值因为生成时已调用过）
+    const runResolution = (node.content.resolution || '480p').toLowerCase();
+    const duration = typeof node.content.duration === 'string' ? parseInt(node.content.duration, 10) || 5 : (node.content.duration || 5);
+    let pointsCost: number;
+    if (isSD2) {
+      pointsCost = duration * getDynamicPriceSync(node.content.sd2Model || 'sd2-720p-fast');
+    } else {
+      // RunningHub 引擎：从数据库查询价格（不再使用 fallback 映射）
+      const runningHubModelId = `runninghub-${runResolution}`;
+      const runningHubPrice = getDynamicPriceSync(runningHubModelId);
+      const perSecond = runningHubPrice !== 50 ? runningHubPrice : 1000;
+      pointsCost = Math.ceil(duration * perSecond);
+    }
+
+    const resumeInterval = setInterval(async () => {
+      if (Date.now() - pollStartTime > MAX_WAIT_MS) {
+        clearInterval(resumeInterval);
+        if (isSD2) {
+          sd2PollActiveRef.current = false;
+          const errMsg = `SD2 生成超时（已等待15分钟），已退回 ${pointsCost} 点。可能原因：SD2 服务繁忙、图片解析失败或模型不可用。`;
+          onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
+          await onRefundPoints(pointsCost, `SD2 视频生成超时退回`);
+          alert(`⏱️ SD2 生成超时（15分钟）\n已退回 ${pointsCost} 点\n\n可能原因：\n• SD2 服务繁忙\n• 图片解析失败\n• 模型不可用\n\n请稍后重试或切换 RunningHub 引擎。`);
+        } else {
+          ziyouPollActiveRef.current = false;
+          const errMsg = `RunningHub 生成超时（已等待15分钟），已退回 ${pointsCost} 点。可能原因：队列过长、工作流异常或目标服务不可用。`;
+          onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
+          await onRefundPoints(pointsCost, `真人模型视频生成超时退回（${runResolution}，${duration}秒）`);
+          alert(`⏱️ RunningHub 生成超时（15分钟）\n已退回 ${pointsCost} 点\n\n可能原因：\n• RunningHub 队列过长\n• 工作流配置异常\n• 目标服务不可用\n\n请稍后重试或切换引擎。`);
+        }
+        return;
+      }
+      try {
+        let completed = false;
+        let failed = false;
+
+        if (isSD2) {
+          // ===== SD2 恢复轮询 =====
+          const sd2Token = localStorage.getItem('dazzling_star_token');
+          const statusResponse = await fetch(`/api/sd2/video/status/${taskId}`, {
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${sd2Token}` },
+          });
+          if (statusResponse.ok) {
+            const statusData = await statusResponse.json();
+            if (statusData.status === 'completed') {
+              clearInterval(resumeInterval);
+              sd2PollActiveRef.current = false;
+              completed = true;
+              const videoUrl = statusData.metadata?.url;
+              if (videoUrl) {
+                onUpdateContent({
+                  ...node.content,
+                  videos: [{ url: videoUrl, prompt: node.content.prompt || '', mode: 'sd2' }],
+                  status: 'completed',
+                  taskId,
+                });
+
+                autoSaveGeneratedMedia({
+                  mediaUrl: videoUrl,
+                  mediaType: 'video',
+                  nodeType: node.type,
+                  nodeId: node.id,
+                }).catch(() => {});
+              }
+            } else if (statusData.status === 'failed') {
+              clearInterval(resumeInterval);
+              sd2PollActiveRef.current = false;
+              failed = true;
+              const sd2ErrMsg = statusData.error?.message || statusData.error?.detail || statusData.message || '生成失败';
+              let sd2UserMsg = sd2ErrMsg;
+              if (sd2ErrMsg.includes('image') || sd2ErrMsg.includes('picture') || sd2ErrMsg.includes('图片')) {
+                sd2UserMsg = `图片处理失败: ${sd2ErrMsg}\n\n建议：\n1. 检查参考图片是否为有效格式（JPG/PNG）\n2. 尝试更换图片或使用其他图片源节点`;
+              } else if (sd2ErrMsg.includes('timeout')) {
+                sd2UserMsg = `请求超时: ${sd2ErrMsg}\n\n建议：\n1. 网络不稳定导致请求超时\n2. SD2 服务响应缓慢\n3. 请稍后重试`;
+              } else if (sd2ErrMsg.includes('model')) {
+                sd2UserMsg = `模型异常: ${sd2ErrMsg}\n\n建议：\n1. 当前模型可能不可用\n2. 尝试切换不同的模型或分辨率`;
+              }
+              const errMsg = `${sd2UserMsg}\n\n已退回 ${pointsCost} 点`;
+              onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
+              await onRefundPoints(pointsCost, `SD2 视频生成失败退回`);
+              alert(`⏱️ SD2 生成失败（页面刷新后恢复轮询检测到）\n已退回 ${pointsCost} 点\n\n错误详情：\n${sd2UserMsg}`);
+            }
+          }
+        } else {
+          // ===== RunningHub 恢复轮询 =====
+          const statusResponse = await fetch('/api/proxy/runninghub/query', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ taskId })
+          });
+          if (!statusResponse.ok) return;
+          const task = await statusResponse.json();
+          if (task.status === 'SUCCESS' && task.results && task.results.length > 0) {
+            clearInterval(resumeInterval);
+            ziyouPollActiveRef.current = false;
+            completed = true;
+            const videoResult = task.results.find((r: any) => r.outputType === 'mp4') || task.results[0];
+            onUpdateContent({ ...node.content, videos: [{ url: videoResult.url }], status: 'completed', taskId });
+
+            if (videoResult.url) {
+              autoSaveGeneratedMedia({
+                mediaUrl: videoResult.url,
+                mediaType: 'video',
+                nodeType: node.type,
+                nodeId: node.id,
+              }).catch(() => {});
+            }
+          } else if (task.status === 'FAILED') {
+            clearInterval(resumeInterval);
+            ziyouPollActiveRef.current = false;
+            failed = true;
+            const rhErrMsg = task.errorMessage || task.message || task.error || '生成失败';
+            let rhSuggestedActions = '\n\n建议：\n1. 请稍后重试\n2. 如问题持续，请联系技术支持';
+
+            if (rhErrMsg.includes('image') || rhErrMsg.includes('picture') || rhErrMsg.includes('图片') || rhErrMsg.includes('load')) {
+              rhSuggestedActions = '\n\n建议：\n1. 检查参考图片是否为有效格式（JPG/PNG）\n2. 尝试更换图片或使用其他图片源节点\n3. 检查图片URL是否可访问';
+            } else if (rhErrMsg.includes('timeout')) {
+              rhSuggestedActions = '\n\n建议：\n1. 网络不稳定导致请求超时\n2. RunningHub 服务响应缓慢\n3. 请稍后重试';
+            } else if (rhErrMsg.includes('model') || rhErrMsg.includes('workflow') || rhErrMsg.includes('节点')) {
+              rhSuggestedActions = '\n\n建议：\n1. 当前工作流或模型可能配置异常\n2. 尝试切换不同的模型或分辨率\n3. 联系管理员检查工作流配置';
+            } else if (rhErrMsg.includes('quota') || rhErrMsg.includes('limit') || rhErrMsg.includes('超出') || rhErrMsg.includes('balance')) {
+              rhSuggestedActions = '\n\n建议：\n1. RunningHub API 额度不足\n2. 检查单次请求限制\n3. 联系管理员充值或更换 API Key';
+            } else if (rhErrMsg.includes('auth') || rhErrMsg.includes('token') || rhErrMsg.includes('key') || rhErrMsg.includes('permission')) {
+              rhSuggestedActions = '\n\n建议：\n1. RunningHub API Key 可能已过期或失效\n2. 检查 token 配置\n3. 联系管理员重新配置';
+            } else if (rhErrMsg.includes('video')) {
+              rhSuggestedActions = '\n\n建议：\n1. 参考视频格式可能不兼容\n2. 尝试移除参考视频单独测试\n3. 检查视频文件大小是否超限';
+            }
+
+            const errMsg = `${rhErrMsg}${rhSuggestedActions}\n\n已退回 ${pointsCost} 点`;
+            onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
+            await onRefundPoints(pointsCost, `真人模型视频生成失败退回（${runResolution}，${duration}秒）`);
+            alert(`🎬 真人模型生成失败（页面刷新后恢复轮询检测到）\n已退回 ${pointsCost} 点\n\n错误详情：\n${rhErrMsg}${rhSuggestedActions}`);
+          }
+        }
+
+        if (completed || failed) {
+          // 已完成或失败，清理
+        }
+      } catch (e) {
+        console.error('[自有视频] 恢复轮询失败:', e);
+      }
+    }, isSD2 ? 5000 : 30000); // SD2 轮询间隔 5 秒，RunningHub 30 秒
+
+    return () => {
+      clearInterval(resumeInterval);
+      ziyouPollActiveRef.current = false;
+      sd2PollActiveRef.current = false;
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [node.content.taskId, node.content.status, node.type, node.content.sd2Engine]);
+
   // ========== 辅助组件 ==========
 
   // 模板管理按钮组
@@ -972,41 +1343,137 @@ const NodeCard: React.FC<NodeCardProps> = ({
           onBatchAddNodes(result.characters, result.scenes, node.position);
         }
         onUpdateContent({ ...result, parsed: true });
-      } else if (node.type === NodeType.CHARACTER || node.type === NodeType.SCENE) {
+      } else if (node.type === NodeType.CHARACTER || node.type === NodeType.SCENE || node.type === NodeType.ITEM) {
         console.log('🎬 [NodeCard] ========== 开始生成图片 ==========');
         console.log('📌 [NodeCard] 节点类型:', node.type);
         console.log('📌 [NodeCard] 节点ID:', node.id);
 
-        // 扣除点数
+        // 扣除点数（动态价格）
         console.log('💰 [NodeCard] 准备扣除点数...');
-        const success = await onConsumePoints(10, `生成${node.type === NodeType.CHARACTER ? '角色' : '场景'}图片`);
+        const imagePoints = await getDynamicPrice('gpt-image-2');
+        const success = await onConsumePoints(imagePoints, `生成${node.type === NodeType.CHARACTER ? '角色' : node.type === NodeType.ITEM ? '物品' : '场景'}图片`);
         if (!success) {
           console.log('❌ [NodeCard] 点数不足或扣除失败，停止操作');
           return;
         }
         console.log('✅ [NodeCard] 点数扣除成功');
 
-        // 使用编辑提示词中的内容作为主要信息
-        const userPrompt = node.content.prompt || '';
-        console.log('📝 [NodeCard] 用户提示词:', userPrompt || '(空)');
+        let finalPrompt = '';
+        let model = '';
+        let aspectRatio = '16:9';
 
-        const info = node.type === NodeType.CHARACTER
-          ? userPrompt || `Character Name: ${node.content.name}. Appearance: ${node.content.appearance}. Clothing: ${node.content.clothing}. Personality: ${node.content.personality}`
-          : userPrompt || `Scene Name: ${node.content.name}. Type: ${node.content.type}. Atmosphere: ${node.content.atmosphere}. Elements: ${node.content.elements}`;
-        console.log('📋 [NodeCard] 基础信息:', info);
+        if (node.type === NodeType.ITEM) {
+          // 物品节点：使用固定提示词模板
+          const itemDesc = node.content.description || node.content.name || '产品';
+          finalPrompt = `帮我生成图片：1. 中央区域（主视图）：
+画面中央并排展示该角色的标准三视图，包含正视图、侧视图、背视图/俯视图（根据产品类型选择，默认为背视图以匹配参考图），比例精准。产品外观特征：${itemDesc}。
 
-        console.log('🔄 [NodeCard] 调用 generateImagePrompt...');
-        const finalPrompt = await generateImagePrompt(info, node.type === NodeType.CHARACTER ? 'character' : 'scene', node.content.style);
-        console.log('✅ [NodeCard] 最终提示词生成完成');
-        console.log('📝 [NodeCard] 最终提示词:', finalPrompt);
+2. 左上角（材质与配色板）：
+带有视觉引导感，展示该角色的 4 个核心 PBR 材质球与配色。
 
-        const model = node.content.model || 'gemini-3-pro-image-preview';
-        const aspectRatio = node.content.aspectRatio || '16:9';
+3. 右上角或侧边（零部件拆解）：
+展示该角色的核心组件或可拆卸配件的爆炸图/独立图。
+
+4. 右下角（状态变化/局部特写）：
+呈 2x3 网格排版的 6 个独立方框，展示角色的不同工作状态或局部细节特写。
+
+渲染与画质：
+3D次世代写实渲染，高精度工业级模型，物理真实渲染（PBR），光影干净均匀，工作室影棚打光（Studio lighting），硬核工业设计蓝图排版风格，8K超高分辨率，细节拉满。`;
+          model = node.content.model || 'gpt-image-2';
+          aspectRatio = node.content.aspectRatio || '16:9';
+          console.log('📦 [NodeCard] 物品节点 - 使用固定提示词模板');
+        } else if (node.type === NodeType.SCENE) {
+          // 场景节点：智能判断多视角 vs 单视角
+          const userPrompt = node.content.prompt || '';
+          const sceneStyle = node.content.style || '';
+          console.log('📝 [NodeCard] 场景节点 - 用户提示词:', userPrompt || '(空)');
+          console.log('🎨 [NodeCard] 场景节点 - 风格:', sceneStyle || '(未选择)');
+
+          // 风格映射表：中文 -> 英文详细描述（与 geminiService 保持一致）
+          const styleMap: Record<string, string> = {
+            '真人写实': 'photorealistic, realistic photography, high detail, professional photo shoot, natural lighting, cinematic quality',
+            '日漫': 'Japanese anime style, anime art, manga illustration, vibrant colors, clean lines, 2D animation style',
+            '韩漫': 'Korean manhwa style, webtoon art, detailed digital painting, soft shading, modern illustration',
+            '国漫': 'Chinese animation style, donghua art, traditional Chinese aesthetics, elegant design, cultural elements',
+            '皮克斯': 'Pixar 3D animation style, cute and expressive, smooth 3D render, warm lighting, family-friendly design',
+            '美漫': 'American comic book style, Marvel/DC art, bold lines, dynamic poses, dramatic shadows, vibrant colors',
+            '恐怖': 'horror style, dark atmosphere, eerie lighting, unsettling details, creepy aesthetic, gothic elements'
+          };
+          const styleDescription = styleMap[sceneStyle] || sceneStyle;
+          const styleLine = styleDescription ? `\n整体风格要求：${styleDescription}` : '';
+
+          // 智能检测：用户输入是否包含多视角描述（5个视角关键词中命中3个以上视为多视角）
+          const viewKeywords = ['正视角', '背面视角', '左视角', '右视角', '俯视角', '正面', '背面', '左侧', '右侧', '俯视', 'Front View', 'Back View', 'Left', 'Right', 'Top View'];
+          const matchedViews = viewKeywords.filter(kw => userPrompt.includes(kw));
+          const isMultiView = matchedViews.length >= 3;
+
+          if (isMultiView) {
+            // 多视角模式：用户输入了多个视角描述，套用多视角布局模板
+            console.log('🔄 [NodeCard] 场景节点 - 检测到多视角描述，使用多视角布局模板');
+            const sceneLayoutTemplate = `帮我生成图片：场景多视角设计图，采用 2×2 + 1 底部横幅俯视图布局：
+
+1. 左上区域（正视角）：
+场景正面全景视图，展示场景的主要视觉面貌、空间结构与核心元素。
+
+2. 右上区域（背面视角）：
+场景背面视图，展示场景背面的结构、细节与环境延伸。
+
+3. 左中区域（左视角）：
+场景左侧视图，展示左侧空间布局、物体分布与光影关系。
+
+4. 右中区域（右视角）：
+场景右侧视图，展示右侧空间布局、物体分布与光影关系。
+
+5. 底部横跨全宽（俯视角）：
+场景俯视全景图，以鸟瞰视角展示场景整体平面布局、物体位置关系与空间层次。
+
+场景描述：${userPrompt}${styleLine}
+
+渲染与画质：
+高精度场景渲染，光影真实，构图清晰，各视角风格统一，8K超高分辨率，细节拉满。`;
+            finalPrompt = sceneLayoutTemplate;
+          } else {
+            // 单视角模式：用户只输入了一个视角/场景描述，直接生成该特定视角的图片
+            console.log('🔄 [NodeCard] 场景节点 - 单视角描述，直接生成特定视角图片');
+            finalPrompt = `帮我生成图片：${userPrompt}${styleLine}
+
+渲染与画质：
+高精度场景渲染，光影真实，构图清晰，8K超高分辨率，细节拉满。`;
+          }
+
+          console.log('✅ [NodeCard] 场景节点最终提示词生成完成');
+          console.log('📝 [NodeCard] 最终提示词:', finalPrompt);
+
+          model = node.content.model || 'gpt-image-2';
+          aspectRatio = node.content.aspectRatio || '16:9';
+        } else {
+          // 角色节点：AI 翻译增强提示词
+          const userPrompt = node.content.prompt || '';
+          console.log('📝 [NodeCard] 用户提示词:', userPrompt || '(空)');
+
+          const info = userPrompt || `Character Name: ${node.content.name}. Appearance: ${node.content.appearance}. Clothing: ${node.content.clothing}. Personality: ${node.content.personality}`;
+          console.log('📋 [NodeCard] 基础信息:', info);
+
+          console.log('🔄 [NodeCard] 调用 generateImagePrompt...');
+          finalPrompt = await generateImagePrompt(info, 'character', node.content.style);
+          console.log('✅ [NodeCard] 最终提示词生成完成');
+          console.log('📝 [NodeCard] 最终提示词:', finalPrompt);
+
+          model = node.content.model || 'gpt-image-2';
+          aspectRatio = node.content.aspectRatio || '16:9';
+        }
         console.log('🎨 [NodeCard] 使用模型:', model);
         console.log('📐 [NodeCard] 画幅比例:', aspectRatio);
 
+        // 参考图：当使用 Seedream 模型且有参考图时传入
+        const referenceImages: string[] = [];
+        if (node.content.referenceImage) {
+          referenceImages.push(node.content.referenceImage);
+          console.log('🖼️ [NodeCard] 携带参考图进行生成');
+        }
+
         console.log('🔄 [NodeCard] 调用 generateImage...');
-        const image = await generateImage(finalPrompt, aspectRatio, model);
+        const image = await generateImage(finalPrompt, aspectRatio, model as any, referenceImages.length > 0 ? referenceImages : undefined);
         console.log('🔍 [NodeCard] generateImage 返回值类型:', typeof image);
         console.log('🔍 [NodeCard] generateImage 返回值:', image ? (image.startsWith('data:') ? '[Base64 图片数据]' : image) : 'null');
 
@@ -1027,7 +1494,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 model: model,
                 prompt: finalPrompt,
                 result_url: image,
-                points_consumed: 10,
+                points_consumed: 200,
                 status: 'success'
               })
             });
@@ -1036,7 +1503,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
             console.error('❌ [NodeCard] 记录生成历史失败:', err);
           }
         } else {
-          console.error('❌ [NodeCard] 图片生成失败，image 为 null');
+          console.error('❌ [NodeCard] 图片生成失败，image 为 null，退回点数');
+          try {
+            await onRefundPoints(200, `生图失败退回点数 - ${node.type === NodeType.CHARACTER ? '角色' : node.type === NodeType.ITEM ? '物品' : '场景'}`);
+          } catch (err) {
+            console.error('❌ [NodeCard] 点数退回失败:', err);
+          }
         }
 
         // 只更新图片，保留用户在"编辑提示词"中输入的原始内容
@@ -1048,167 +1520,74 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         onUpdateContent({ ...node.content, image, generatedPrompt: finalPrompt, progressInfo: undefined });
 
+        // 自动保存生成的图片到服务器
+        if (image) {
+          autoSaveGeneratedMedia({
+            mediaUrl: image,
+            mediaType: 'image',
+            nodeType: node.type,
+            nodeId: node.id,
+          }).catch(() => {});
+        }
+
         console.log('✅ [NodeCard] onUpdateContent 调用完成');
         console.log('🎬 [NodeCard] ========== 图片生成流程结束 ==========');
       } else if (node.type === NodeType.BLEND) {
-        // 溶图节点：获取上游节点的数据
-        const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
-        const characterNodes = upstreamNodes.filter(n => n.type === NodeType.CHARACTER && n.content.image);
-        const sceneNodes = upstreamNodes.filter(n => n.type === NodeType.SCENE && n.content.image);
-        // 支持上传节点的输出
-        const uploadNodes = upstreamNodes.filter(n => n.type === NodeType.UPLOAD && n.content.image);
-
-        // 收集所有可用的图片
-        const allAvailableImages = [
-          ...characterNodes.map(n => n.content.image),
-          ...sceneNodes.map(n => n.content.image),
-          ...uploadNodes.map(n => n.content.image)
-        ];
-
-        if (allAvailableImages.length < 2) {
-          alert('溶图需要至少2张图片。请连接：\n1. 至少一个角色节点和一个场景节点，或\n2. 至少一个上传节点（包含2张以上图片），或\n3. 任意组合的已生成图片节点');
-          return;
-        }
-
-        // 扣除点数
-        const success = await onConsumePoints(10, '生成溶图');
-        if (!success) return;
-
-        // 使用用户补充说明作为提示词（如果没有补充说明，使用默认提示）
-        const blendPrompt = node.content.userNote || 'Blend characters with scene naturally, maintain character appearance and scene atmosphere, create coherent composition, photorealistic style, high quality, 8K resolution';
-
-        // 生成融合图片
-        const model = node.content.model || 'gemini-3-pro-image-preview';
-        const blendedImage = await generateBlendImage(
-          blendPrompt,
-          allAvailableImages,
-          node.content.aspectRatio || '16:9',
-          model
-        );
-
-        // 记录生成历史（后台统计）
-        if (blendedImage) {
-          try {
-            const token = localStorage.getItem('dazzling_star_token');
-            await fetch('/api/generations/record', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${token}`
-              },
-              body: JSON.stringify({
-                type: 'image',
-                engine: model.includes('kegeai') ? 'kegeai' : model.includes('volcano') ? 'volcano' : model.includes('minimax') ? 'minimax' : 'gemini',
-                model: model,
-                prompt: blendPrompt,
-                result_url: blendedImage,
-                points_consumed: 10,
-                status: 'success'
-              })
-            });
-          } catch (err) {
-            console.error('记录生成历史失败:', err);
-          }
-        }
-
-        // 🔧 保留其他字段，同时清除 progressInfo 避免 finally 块覆盖
-        onUpdateContent({
-          ...node.content,
-          prompt: blendPrompt,
-          image: blendedImage,
-          inputImages: allAvailableImages,
-          progressInfo: undefined
-        });
-      } else if (node.type === NodeType.DIRECTOR) {
-        // 导演工作台节点：获取上游节点的数据
-        const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
-        const upstreamWithImage = upstreamNodes.find(n => n.content.image);
-
-        if (!upstreamWithImage) {
-          alert('请先连接一个已生成图片的节点（溶图/角色/场景）');
-          return;
-        }
-
-        // 扣除点数
-        const success = await onConsumePoints(10, '生成导演镜头');
-        if (!success) return;
-
-        // 提取上游图片和提示词作为基础描述
-        const baseImage = upstreamWithImage.content.image;
-        const baseDescription = upstreamWithImage.content.prompt || '场景图片';
-
-        // 构建镜头参数 (v1.18重构 - 只保留角度和景别)
-        const cameraAngle = node.content.cameraAngle || '平视角度';
-        const shotSize = node.content.shotSize || '中景镜头';
-        const userNote = node.content.prompt || ''; // 用户编辑的补充提示词
-
-        // 生成导演工作台提示词 (v1.18重构 - 直接映射模式，同步函数)
-        const directorPrompt = generateDirectorPrompt(
-          cameraAngle,
-          shotSize,
-          userNote
-        );
-
-        // 生成调整后的镜头图
-        const model = node.content.model || 'gemini-3-pro-image-preview';
-        const directorImage = await generateDirectorImage(
-          directorPrompt,
-          baseImage,
-          '16:9', // 默认画幅比例
-          model
-        );
-
-        // 记录生成历史（后台统计）
-        if (directorImage) {
-          try {
-            const token = localStorage.getItem('dazzling_star_token');
-            await fetch('/api/generations/record', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${token}`
-              },
-              body: JSON.stringify({
-                type: 'image',
-                engine: model.includes('kegeai') ? 'kegeai' : model.includes('volcano') ? 'volcano' : model.includes('minimax') ? 'minimax' : 'gemini',
-                model: model,
-                prompt: directorPrompt,
-                result_url: directorImage,
-                points_consumed: 10,
-                status: 'success'
-              })
-            });
-          } catch (err) {
-            console.error('记录生成历史失败:', err);
-          }
-        }
-
-        // 🔧 保留其他字段，同时清除 progressInfo 避免 finally 块覆盖
-        onUpdateContent({
-          ...node.content,
-          image: directorImage,
-          inputImage: baseImage,
-          prompt: directorPrompt, // 保存生成的提示词
-          cameraAngle,
-          shotSize,
-          progressInfo: undefined
-        });
+        // BLEND 生成逻辑已迁移至 BlendNodeParams 组件的 handleGenerate
+        // 此处保留分支以兼容旧的调用路径，实际不会执行（生成按钮由 BlendNodeParams 内部处理）
+        console.log('⚠️ [溶图] handleAction 中的 BLEND 分支已废弃，请使用 BlendNodeParams');
       } else if (node.type === NodeType.STORYBOARD) {
-        // 分镜节点：获取上游节点的数据
+        // 分镜节点：获取所有上游节点的图片（支持多参考图，多字段收集）
         const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
-        const upstreamWithImage = upstreamNodes.find(n => n.content.image);
 
-        if (!upstreamWithImage) {
-          alert('请先连接一个已生成图片的节点（导演工作台/溶图/角色/场景）');
-          return;
+        // 从每个上游节点收集所有图片（支持 uploadedUrls、upscaledImages、croppedImages、outputImage、image 等多种字段）
+        const allReferenceImages: string[] = [];
+        upstreamNodes.forEach(upstreamNode => {
+          let nodeImages: string[] = [];
+          if (upstreamNode.content.uploadedUrls && upstreamNode.content.uploadedUrls.length > 0) {
+            // 上传下载节点：收集所有已上传的URL
+            nodeImages = upstreamNode.content.uploadedUrls;
+            console.log(`[分镜] 上游节点[${upstreamNode.id.slice(-6)}] 是上传下载节点，图片数量:`, nodeImages.length);
+          } else if (upstreamNode.content.upscaledImages && upstreamNode.content.upscaledImages.length > 0) {
+            // 超分节点：收集所有超分后的图片
+            nodeImages = upstreamNode.content.upscaledImages;
+            console.log(`[分镜] 上游节点[${upstreamNode.id.slice(-6)}] 是超分节点，图片数量:`, nodeImages.length);
+          } else if (upstreamNode.content.croppedImages && upstreamNode.content.croppedImages.length > 0) {
+            // 图片编辑节点：收集所有裁切后的图片
+            nodeImages = upstreamNode.content.croppedImages;
+            console.log(`[分镜] 上游节点[${upstreamNode.id.slice(-6)}] 是图片编辑节点，图片数量:`, nodeImages.length);
+          } else if (upstreamNode.content.outputImage) {
+            // 细节重绘节点
+            nodeImages = [upstreamNode.content.outputImage];
+            console.log(`[分镜] 上游节点[${upstreamNode.id.slice(-6)}] 是细节重绘节点`);
+          } else if (upstreamNode.content.image) {
+            // 普通节点（角色/场景/溶图/导演工作台等）
+            nodeImages = [upstreamNode.content.image];
+            console.log(`[分镜] 上游节点[${upstreamNode.id.slice(-6)}] 是单图节点`);
+          }
+
+          // 去重合并
+          nodeImages.forEach(img => {
+            if (img && img.length > 0 && !allReferenceImages.includes(img)) {
+              allReferenceImages.push(img);
+            }
+          });
+        });
+
+        // v3.3.1 支持多参考图模式：收集所有上游图片（最多16张）
+        const referenceImages = allReferenceImages.slice(0, 16);
+
+        // 提示用户当前模式
+        if (referenceImages.length === 0) {
+          console.log('[分镜] 无上游参考图，使用纯文本生成模式');
+        } else {
+          console.log(`[分镜] 检测到 ${referenceImages.length} 张上游参考图，使用多参考图模式`);
         }
 
-        // 扣除点数
-        const success = await onConsumePoints(10, '生成分镜');
+        // 扣除点数（动态价格）
+        const storyboardPoints = await getDynamicPrice('gpt-image-2');
+        const success = await onConsumePoints(storyboardPoints, '生成分镜');
         if (!success) return;
-
-        // 提取上游图片作为参考图
-        const baseImage = upstreamWithImage.content.image;
 
         // 获取用户补充说明（参数区文本框）
         const userNote = node.content.userNote || '';
@@ -1218,16 +1597,16 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         // 生成分镜提示词（固定模板 + userNote + prompt）
         const storyboardPrompt = await generateStoryboardPrompt(
-          baseImage,
+          referenceImages,
           userNote,
           editPrompt
         );
 
         // 生成9宫格分镜图
-        const model = node.content.model || 'gemini-3-pro-image-preview';
+        const model = node.content.model || 'gpt-image-2';
         const storyboardImage = await generateStoryboardImage(
           storyboardPrompt,
-          baseImage,
+          referenceImages,
           node.content.aspectRatio || '16:9',
           model
         );
@@ -1248,12 +1627,19 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 model: model,
                 prompt: storyboardPrompt,
                 result_url: storyboardImage,
-                points_consumed: 10,
+                points_consumed: 200,
                 status: 'success'
               })
             });
           } catch (err) {
             console.error('记录生成历史失败:', err);
+          }
+        } else {
+          console.error('❌ [NodeCard] 分镜图生成失败，退回点数');
+          try {
+            await onRefundPoints(200, '生图失败退回点数 - 分镜');
+          } catch (err) {
+            console.error('❌ [NodeCard] 点数退回失败:', err);
           }
         }
 
@@ -1262,25 +1648,47 @@ const NodeCard: React.FC<NodeCardProps> = ({
           ...node.content,
           prompt: storyboardPrompt,
           image: storyboardImage,
-          inputImage: baseImage,
+          inputImage: referenceImages[0] || null,
           progressInfo: undefined
         });
+
+        // 自动保存生成的分镜图片到服务器
+        if (storyboardImage) {
+          autoSaveGeneratedMedia({
+            mediaUrl: storyboardImage,
+            mediaType: 'image',
+            nodeType: node.type,
+            nodeId: node.id,
+          }).catch(() => {});
+        }
       } else if (node.type === NodeType.IMAGE_EDIT) {
         // 图片编辑节点：裁切宫格图片（支持4/6/9宫格）
         // 优先使用来自展开面板的图片（node.content.image），其次才是上游节点
-        let sourceImage = null;
+        let sourceImage: string | null = null;
 
-        if (node.content.image) {
-          // 来自展开面板连接的图片
-          sourceImage = node.content.image;
-          console.log('✅ 使用展开面板连接的图片');
+        // 统一从一个节点取最佳图片地址：image 优先，其次 outputCosUrl，再次 referenceImage
+        const pickBestImageSource = (c: any): string | null => {
+          if (!c) return null;
+          if (typeof c.image === 'string' && c.image) return c.image;
+          if (typeof c.outputCosUrl === 'string' && c.outputCosUrl) return c.outputCosUrl;
+          if (typeof c.referenceImage === 'string' && c.referenceImage) return c.referenceImage;
+          return null;
+        };
+
+        const selfSource = pickBestImageSource(node.content);
+        if (selfSource) {
+          sourceImage = selfSource;
+          console.log('✅ [IMAGE_EDIT] 使用展开面板连接的图片:', sourceImage.slice(0, 80));
         } else {
-          // 自动获取上游节点的图片
+          // 自动获取上游节点的图片（兼容 GPT Image 2 / Seedream 5.0 Lite 仅有 outputCosUrl 的情况）
           const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
-          const upstreamWithImage = upstreamNodes.find(n => n.content.image);
-          if (upstreamWithImage) {
-            sourceImage = upstreamWithImage.content.image;
-            console.log('✅ 使用上游节点的图片');
+          for (const un of upstreamNodes) {
+            const url = pickBestImageSource(un.content);
+            if (url) {
+              sourceImage = url;
+              console.log('✅ [IMAGE_EDIT] 使用上游节点的图片, nodeType=', un.type, ' url=', url.slice(0, 80));
+              break;
+            }
           }
         }
 
@@ -1318,6 +1726,18 @@ const NodeCard: React.FC<NodeCardProps> = ({
             selectedCells: selectedCells,
             gridMode: gridMode
           });
+
+          // 自动保存裁切后的图片到服务器
+          for (const croppedImg of croppedImages) {
+            if (croppedImg) {
+              autoSaveGeneratedMedia({
+                mediaUrl: croppedImg,
+                mediaType: 'image',
+                nodeType: node.type,
+                nodeId: node.id,
+              }).catch(() => {});
+            }
+          }
         } catch (err) {
           console.error("Image cropping error:", err);
           alert('图片裁切失败');
@@ -1327,7 +1747,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         return; // 跳过后面的 setIsProcessing
       } else if (node.type === NodeType.SUPER_RES) {
-        // 超分节点：对图片进行超分处理
+        // 超分节点：使用 Volcano doubao-seedream-4-5-251128 进行图生图超分
         const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
         const upstreamNode = upstreamNodes[0];
 
@@ -1341,9 +1761,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
         if (upstreamNode.content.croppedImages && upstreamNode.content.croppedImages.length > 0) {
           // 来自图片编辑节点的多张图片
           inputImages = upstreamNode.content.croppedImages;
-        } else if (upstreamNode.content.image) {
-          // 单张图片
-          inputImages = [upstreamNode.content.image];
+        } else if (getNodeOutputImage(upstreamNode)) {
+          // 单张图片（含角色/场景/物品参考图回退）
+          inputImages = [getNodeOutputImage(upstreamNode)!];
         }
 
         if (inputImages.length === 0) {
@@ -1351,36 +1771,70 @@ const NodeCard: React.FC<NodeCardProps> = ({
           return;
         }
 
-        const scale = node.content.scale || 2;
+        const resolution = node.content.resolution || '2K';
+        const aspectRatio = node.content.aspectRatio || '16:9';
         const userNote = node.content.userNote || '';
-        const artStyle = node.content.artStyle || '电影概念艺术';
 
-        // 消耗点数：每张图片10点
-        const success = await onConsumePoints(10 * inputImages.length, `超分${inputImages.length}张图片`);
+        // 消耗点数（动态价格）
+        const superResPoints = await getDynamicPrice('super_res');
+        const success = await onConsumePoints(superResPoints, `清晰度提升${inputImages.length}张图片`);
         if (!success) return;
 
         setIsProcessing(true);
 
         try {
-          // 批量超分处理
+          // 批量清晰度提升处理（使用 Volcano 引擎）
           const upscaledImages: string[] = [];
-          for (const img of inputImages) {
-            const upscaled = await upscaleImage(img, scale, userNote, artStyle);
-            if (upscaled) {
-              upscaledImages.push(upscaled);
+          for (let i = 0; i < inputImages.length; i++) {
+            const img = inputImages[i];
+            console.log(`🔄 处理第 ${i + 1}/${inputImages.length} 张图片...`);
+            try {
+              const upscaled = await upscaleImageWithVolcano(img, resolution, aspectRatio, userNote);
+              if (upscaled) {
+                upscaledImages.push(upscaled);
+                console.log(`✅ 第 ${i + 1} 张图片处理成功`);
+              } else {
+                console.error(`❌ 第 ${i + 1} 张图片处理失败：返回 null`);
+                throw new Error(`第 ${i + 1} 张图片处理失败`);
+              }
+            } catch (imgError) {
+              console.error(`❌ 第 ${i + 1} 张图片处理出错:`, imgError);
+              throw new Error(`第 ${i + 1} 张图片处理失败: ${imgError instanceof Error ? imgError.message : String(imgError)}`);
             }
+          }
+
+          if (upscaledImages.length === 0) {
+            throw new Error('所有图片处理均失败');
           }
 
           // 🔧 保留其他字段
           onUpdateContent({
             ...node.content,
             upscaledImages: upscaledImages,
-            scale: scale
+            resolution: resolution,
+            aspectRatio: aspectRatio
             // 注意：不保存inputImages以节省内存，输入图片会从上游节点动态获取
           });
+
+          // 自动保存超分后的图片到服务器
+          for (const upscaledImg of upscaledImages) {
+            if (upscaledImg) {
+              autoSaveGeneratedMedia({
+                mediaUrl: upscaledImg,
+                mediaType: 'image',
+                nodeType: node.type,
+                nodeId: node.id,
+              }).catch(() => {});
+            }
+          }
+
+          if (upscaledImages.length < inputImages.length) {
+            alert(`部分图片处理成功：${upscaledImages.length}/${inputImages.length}`);
+          }
         } catch (err) {
-          console.error("Upscaling error:", err);
-          alert('超分处理失败');
+          console.error("清晰度提升错误:", err);
+          const errorMsg = err instanceof Error ? err.message : String(err);
+          alert(`清晰度提升失败: ${errorMsg}\n\n请查看控制台获取详细错误信息`);
         } finally {
           setIsProcessing(false);
         }
@@ -1388,37 +1842,43 @@ const NodeCard: React.FC<NodeCardProps> = ({
         return; // 跳过后面的 setIsProcessing
       } else if (node.type === NodeType.UPLOAD) {
         // 上传节点：将Base64图片上传到服务器，转换为HTTPS URL
+        // 支持多个节点同时输入，合并所有上游节点的图片
         const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
-        const upstreamNode = upstreamNodes[0];
 
-        if (!upstreamNode) {
+        if (upstreamNodes.length === 0) {
           alert('请先连接一个已生成图片的节点（超分/图片编辑/角色/场景/溶图/导演工作台）');
           return;
         }
 
-        // 获取输入图片（可能是单张或多张）
+        // 从所有上游节点收集图片（去重），数量不限
         let inputImages: string[] = [];
-        if (upstreamNode.content.uploadedUrls && upstreamNode.content.uploadedUrls.length > 0) {
-          // 🔧 来自另一个上传下载节点的URL
-          inputImages = upstreamNode.content.uploadedUrls;
-          console.log('📤 上游是上传下载节点，图片数量:', inputImages.length);
-        } else if (upstreamNode.content.upscaledImages && upstreamNode.content.upscaledImages.length > 0) {
-          // 来自超分节点的多张图片
-          inputImages = upstreamNode.content.upscaledImages;
-          console.log('🔍 上游是超分节点，图片数量:', inputImages.length);
-        } else if (upstreamNode.content.croppedImages && upstreamNode.content.croppedImages.length > 0) {
-          // 来自图片编辑节点的多张图片
-          inputImages = upstreamNode.content.croppedImages;
-          console.log('✂️ 上游是图片编辑节点，图片数量:', inputImages.length);
-        } else if (upstreamNode.content.outputImage) {
-          // 🆕 来自细节重绘节点的输出图片
-          inputImages = [upstreamNode.content.outputImage];
-          console.log('🖌️ 上游是细节重绘节点');
-        } else if (upstreamNode.content.image) {
-          // 单张图片
-          inputImages = [upstreamNode.content.image];
-          console.log('🖼️ 上游是单图节点');
-        }
+        upstreamNodes.forEach(upstreamNode => {
+          let nodeImages: string[] = [];
+          if (upstreamNode.content.uploadedUrls && upstreamNode.content.uploadedUrls.length > 0) {
+            nodeImages = upstreamNode.content.uploadedUrls;
+            console.log(`📤 上游节点[${upstreamNode.id.slice(-6)}] 是上传下载节点，图片数量:`, nodeImages.length);
+          } else if (upstreamNode.content.upscaledImages && upstreamNode.content.upscaledImages.length > 0) {
+            nodeImages = upstreamNode.content.upscaledImages;
+            console.log(`🔍 上游节点[${upstreamNode.id.slice(-6)}] 是超分节点，图片数量:`, nodeImages.length);
+          } else if (upstreamNode.content.croppedImages && upstreamNode.content.croppedImages.length > 0) {
+            nodeImages = upstreamNode.content.croppedImages;
+            console.log(`✂️ 上游节点[${upstreamNode.id.slice(-6)}] 是图片编辑节点，图片数量:`, nodeImages.length);
+          } else if (upstreamNode.content.outputImage) {
+            nodeImages = [upstreamNode.content.outputImage];
+            console.log(`🖌️ 上游节点[${upstreamNode.id.slice(-6)}] 是细节重绘节点`);
+          } else if (getNodeOutputImage(upstreamNode)) {
+            nodeImages = [getNodeOutputImage(upstreamNode)!];
+            console.log(`🖼️ 上游节点[${upstreamNode.id.slice(-6)}] 是单图节点（含参考图回退）`);
+          }
+          // 去重合并
+          nodeImages.forEach(img => {
+            if (img && !inputImages.includes(img)) {
+              inputImages.push(img);
+            }
+          });
+        });
+
+        console.log(`📦 合并后总图片数量: ${inputImages.length}（来自 ${upstreamNodes.length} 个节点）`);
 
         if (inputImages.length === 0) {
           alert('上游节点没有可用的图片');
@@ -1498,9 +1958,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
         } else if (upstreamNode.content.outputImage) {
           // 从细节重绘节点的输出
           inputImage = upstreamNode.content.outputImage;
-        } else if (upstreamNode.content.image) {
-          // 从通用图片字段
-          inputImage = upstreamNode.content.image;
+        } else if (getNodeOutputImage(upstreamNode)) {
+          // 从有效输出图片（含角色/场景/物品参考图回退）
+          inputImage = getNodeOutputImage(upstreamNode)!;
         }
 
         if (!inputImage) {
@@ -1512,8 +1972,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
         const positivePrompt = node.content.positivePrompt || '丰富的细节，8k，细节明确';
         const negativePrompt = node.content.negativePrompt || '丑陋的，残缺的，低质量';
 
-        // 扣除点数
-        const success = await onConsumePoints(10, '细节重绘');
+        // 扣除点数（动态价格）
+        const detailRefinePoints = await getDynamicPrice('detail_refine');
+        const success = await onConsumePoints(detailRefinePoints, '细节重绘');
         if (!success) return;
 
         setIsProcessing(true);
@@ -1594,6 +2055,17 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   inputImage: inputImage
                 });
                 console.log('✅ 细节重绘完成:', task.outputUrl);
+
+                // 自动保存重绘后的图片到服务器
+                if (task.outputUrl) {
+                  autoSaveGeneratedMedia({
+                    mediaUrl: task.outputUrl,
+                    mediaType: 'image',
+                    nodeType: node.type,
+                    nodeId: node.id,
+                  }).catch(() => {});
+                }
+
                 setIsProcessing(false);
               }
 
@@ -1620,7 +2092,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
               console.error('轮询任务状态失败:', pollError);
               // 继续轮询
             }
-          }, 10000); // 每10秒轮询一次（避免429错误，3分钟任务仅18次请求）
+          }, 120000); // 每2分钟轮询一次（任务耗时2-5分钟，降低API请求频率）
 
         } catch (err) {
           console.error('细节重绘失败:', err);
@@ -1629,9 +2101,168 @@ const NodeCard: React.FC<NodeCardProps> = ({
         }
 
         return; // 跳过后面的 setIsProcessing
+      } else if (node.type === NodeType.MULTI_ANGLE) {
+        // 多角度调整节点：调用 RunningHub Qwen Multiangle Camera 工作流
+        const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+        const upstreamNode = upstreamNodes[0];
+
+        if (!upstreamNode) {
+          alert('请先连接一个已生成图片的节点');
+          return;
+        }
+
+        // 从连接的 imageIndex 获取正确的图片索引
+        const incomingConnection = connections.find(c => c.targetId === node.id && c.sourceId === upstreamNode.id);
+        const imageIndex = incomingConnection?.imageIndex ?? 0;
+
+        let inputImage: string | null = null;
+
+        if (upstreamNode.content.uploadedUrls && upstreamNode.content.uploadedUrls.length > 0) {
+          const urls = upstreamNode.content.uploadedUrls;
+          const index = Math.min(imageIndex, urls.length - 1);
+          inputImage = urls[index];
+        } else if (upstreamNode.content.outputImage) {
+          inputImage = upstreamNode.content.outputImage;
+        } else if (getNodeOutputImage(upstreamNode)) {
+          inputImage = getNodeOutputImage(upstreamNode)!;
+        }
+
+        if (!inputImage) {
+          alert('上游节点没有可用的图片');
+          return;
+        }
+
+        const horizontalAngle = node.content.horizontalAngle ?? 91;
+        const verticalAngle = node.content.verticalAngle ?? 14;
+        const zoom = node.content.zoom ?? 3.7;
+
+        // 扣除点数（动态价格）
+        const multiAnglePoints = await getDynamicPrice('multi_angle');
+        const success = await onConsumePoints(multiAnglePoints, '多角度调整');
+        if (!success) return;
+
+        setIsProcessing(true);
+
+        try {
+          const token = localStorage.getItem('dazzling_star_token');
+          const response = await fetch('/api/render-tasks', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${token}`
+            },
+            body: JSON.stringify({
+              inputKey: inputImage,
+              engine: 'runninghub',
+              params: {
+                workflowId: '2040756351814602754',
+                horizontalAngle: horizontalAngle,
+                verticalAngle: verticalAngle,
+                zoom: zoom,
+              },
+              idempotencyKey: `${node.id}-${Date.now()}`
+            })
+          });
+
+          if (!response.ok) {
+            const error = await response.json();
+            throw new Error(error.message || '创建多角度任务失败');
+          }
+
+          const result = await response.json();
+          const taskId = result.id;
+
+          console.log('✅ 多角度调整任务已创建:', taskId);
+
+          onUpdateContent({
+            ...node.content,
+            taskId: taskId,
+            status: 'processing',
+            inputImage: inputImage
+          });
+
+          // 轮询任务状态（每2分钟）
+          const pollInterval = setInterval(async () => {
+            try {
+              const statusResponse = await fetch(`/api/render-tasks/${taskId}`, {
+                headers: {
+                  'Authorization': `Bearer ${token}`
+                }
+              });
+
+              if (!statusResponse.ok) {
+                throw new Error('获取任务状态失败');
+              }
+
+              const task = await statusResponse.json();
+
+              console.log('📊 多角度任务状态:', task.status, '进度:', task.progress);
+
+              onUpdateContent({
+                ...node.content,
+                status: task.status,
+                progress: task.progress || 0,
+                taskId: taskId,
+                inputImage: inputImage
+              });
+
+              if (task.status === 'succeeded' && task.outputUrl) {
+                clearInterval(pollInterval);
+                onUpdateContent({
+                  ...node.content,
+                  outputImage: task.outputUrl,
+                  status: 'completed',
+                  taskId: taskId,
+                  inputImage: inputImage
+                });
+                console.log('✅ 多角度调整完成:', task.outputUrl);
+
+                // 自动保存多角度调整后的图片到服务器
+                if (task.outputUrl) {
+                  autoSaveGeneratedMedia({
+                    mediaUrl: task.outputUrl,
+                    mediaType: 'image',
+                    nodeType: node.type,
+                    nodeId: node.id,
+                  }).catch(() => {});
+                }
+
+                setIsProcessing(false);
+              }
+
+              if (task.status === 'failed') {
+                clearInterval(pollInterval);
+                onUpdateContent({
+                  ...node.content,
+                  status: 'failed',
+                  errorMessage: task.errorMessage || '多角度调整失败',
+                  taskId: taskId,
+                  inputImage: inputImage
+                });
+                console.error('❌ 多角度调整失败:', task.errorMessage);
+                setIsProcessing(false);
+              }
+
+              if (task.status === 'cancelled') {
+                clearInterval(pollInterval);
+                setIsProcessing(false);
+              }
+            } catch (pollError) {
+              console.error('轮询多角度任务状态失败:', pollError);
+            }
+          }, 120000); // 每2分钟轮询一次
+
+        } catch (err) {
+          console.error('多角度调整失败:', err);
+          alert(`多角度调整失败: ${err}`);
+          setIsProcessing(false);
+        }
+
+        return; // 跳过后面的 setIsProcessing
       } else if (node.type === NodeType.VIDEO) {
         // 视频节点：根据生成模式和素材弹窗中勾选的图片生成视频
         const currentMode = node.content.mode || VideoGenerationMode.FIRST_FRAME;
+        const duration = node.content.duration || 5; // 获取用户选择的时长，默认5秒
 
         // 调试日志：检查模式值
         console.log('🔍 [视频生成] node.content.mode:', node.content.mode);
@@ -1663,22 +2294,17 @@ const NodeCard: React.FC<NodeCardProps> = ({
             if (selectedImageUrls.length < 2) {
               validationError = '请在素材弹窗中选定至少2张图片';
             } else {
-              filteredImageUrls = [selectedImageUrls[0], selectedImageUrls[1]];
+              // 尊重用户通过帧顺序调整设置的顺序
+              const savedFrameOrder = node.content.frameOrder || [0, 1];
+              const firstIdx = Math.min(savedFrameOrder[0], selectedImageUrls.length - 1);
+              const lastIdx = Math.min(savedFrameOrder[1], selectedImageUrls.length - 1);
+              filteredImageUrls = [selectedImageUrls[firstIdx], selectedImageUrls[lastIdx]];
             }
             break;
 
           case VideoGenerationMode.TEXT_TO_VIDEO:
             // 文本生成视频，不需要图片
             filteredImageUrls = [];
-            break;
-
-          case VideoGenerationMode.FRAME_SEQUENCE:
-            // 必须勾选至少3张图片
-            if (selectedImageUrls.length < 3) {
-              validationError = '请在素材弹窗中选定至少3张图片';
-            } else {
-              filteredImageUrls = selectedImageUrls;
-            }
             break;
         }
 
@@ -1688,30 +2314,26 @@ const NodeCard: React.FC<NodeCardProps> = ({
           return;
         }
 
-        // 消耗点数：
-        // - FRAME_SEQUENCE: 固定 200 点（生成 1 个视频，传入多张图片）
-        // - FIRST_LAST_FRAME: 固定 200 点（生成 1 个视频，传入首帧+尾帧）
-        // - TEXT_TO_VIDEO: 固定 200 点（生成 1 个视频，不传图片）
-        // - FIRST_FRAME: 200 × 图片数量（每张图生成 1 个视频）
-        let pointsCost = 200; // 默认
+        // 消耗点数（动态价格）：
+        // - FIRST_LAST_FRAME: 单价（生成 1 个视频，传入首帧+尾帧）
+        // - TEXT_TO_VIDEO: 单价（生成 1 个视频，不传图片）
+        // - FIRST_FRAME: 单价 × 图片数量（每张图生成 1 个视频）
+        const veoUnitPrice = await getDynamicPrice('veo3.1-pro');
+        let pointsCost = veoUnitPrice; // 默认
         let videoCountDescription = '1个视频';
 
-        if (currentMode === VideoGenerationMode.FRAME_SEQUENCE) {
-          // 序列帧模式：一次性发送所有图片，生成 1 个视频
-          pointsCost = 200;
-          videoCountDescription = `1个视频（序列帧，${filteredImageUrls.length}张图片）`;
-        } else if (currentMode === VideoGenerationMode.FIRST_LAST_FRAME) {
+        if (currentMode === VideoGenerationMode.FIRST_LAST_FRAME) {
           // 首尾帧模式：发送首帧+尾帧，生成 1 个视频
-          pointsCost = 200;
+          pointsCost = veoUnitPrice;
           videoCountDescription = `1个视频（首尾帧过渡）`;
         } else if (currentMode === VideoGenerationMode.TEXT_TO_VIDEO) {
           // 文本生成视频：1 个视频
-          pointsCost = 200;
+          pointsCost = veoUnitPrice;
           videoCountDescription = '1个视频（文本生成）';
         } else {
           // FIRST_FRAME：每张图生成 1 个视频
           const videoCount = filteredImageUrls.length;
-          pointsCost = 200 * videoCount;
+          pointsCost = veoUnitPrice * videoCount;
           videoCountDescription = `${videoCount}个视频`;
         }
 
@@ -1737,31 +2359,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
               '', // 不传图片URL
               finalVideoPrompt,
               node.content.aspectRatio || '16:9',
-              model
-            );
-
-            videos.push({
-              url: videoUrl,
-              prompt: finalVideoPrompt,
-              mode: currentMode
-            });
-          } else if (currentMode === VideoGenerationMode.FRAME_SEQUENCE) {
-            console.log('✅ [视频生成] 进入 FRAME_SEQUENCE 分支');
-            // 序列帧模式：一次性发送所有图片到 AI，生成 1 个视频
-            const userPrompt = node.content.prompt || '';
-
-            // 生成最终视频提示词（AI优化）
-            const finalVideoPrompt = await generateVideoPrompt('勾选的素材图片（序列帧）', userPrompt, node.content.cameraMovement || '静态');
-
-            const model = node.content.model || 'veo3.1-pro';
-            console.log(`🎞️ 序列帧模式：一次性发送 ${filteredImageUrls.length} 张图片生成视频`);
-
-            // 传入图片数组，生成 1 个视频
-            const videoUrl = await generateVideo(
-              filteredImageUrls, // 传入图片数组
-              finalVideoPrompt,
-              node.content.aspectRatio || '16:9',
-              model
+              model,
+              undefined, // lastFrameImageUrl
+              duration
             );
 
             videos.push({
@@ -1789,7 +2389,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
               finalVideoPrompt,
               node.content.aspectRatio || '16:9',
               model,
-              filteredImageUrls[1] // 尾帧
+              filteredImageUrls[1], // 尾帧
+              duration
             );
 
             videos.push({
@@ -1816,7 +2417,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 imageUrl,
                 finalVideoPrompt,
                 node.content.aspectRatio || '16:9',
-                model
+                model,
+                undefined, // lastFrameImageUrl
+                duration
               );
 
               videos.push({
@@ -1833,7 +2436,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
             try {
               const token = localStorage.getItem('dazzling_star_token');
               const model = node.content.model || 'veo3.1-pro';
-              const engine = model.includes('volcano') ? 'volcano' : model.includes('pollo') ? 'pollo' : 'gemini';
+              const engine = model.includes('volcano') ? 'volcano' : 'gemini';
 
               // 批量记录所有视频生成
               const generations = videos.map(video => ({
@@ -1842,7 +2445,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 model: model,
                 prompt: video.prompt,
                 result_url: video.url,
-                points_consumed: pointsCost / videos.length, // 平均分配点数
+                points_consumed: Math.round(pointsCost / videos.length), // 平均分配点数，取整避免浮点数精度问题
                 status: 'success'
               }));
 
@@ -1867,6 +2470,18 @@ const NodeCard: React.FC<NodeCardProps> = ({
             mode: currentMode,
             generatedPrompt: videos[0]?.prompt // 保存生成的提示词
           });
+
+          // 自动保存生成的视频到服务器
+          for (const video of videos) {
+            if (video.url) {
+              autoSaveGeneratedMedia({
+                mediaUrl: video.url,
+                mediaType: 'video',
+                nodeType: node.type,
+                nodeId: node.id,
+              }).catch(() => {});
+            }
+          }
         } catch (err) {
           console.error("Video generation error:", err);
           alert('视频生成失败');
@@ -1876,8 +2491,694 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         return; // 跳过后面的 setIsProcessing
       }
-    } catch (err) {
+
+      // ⚡ SEEDANCE_MULTIMODAL 节点：地表最强 Seedance 2.0 多模态参考生视频
+      if (node.type === NodeType.SEEDANCE_MULTIMODAL) {
+        // 实时从后端检查权限（不使用缓存，确保管理员开关立即生效）
+        let freshUser;
+        try {
+          freshUser = await getCurrentUser();
+        } catch {
+          freshUser = user;
+        }
+        if (!hasSeedancePermission(freshUser)) {
+          alert('⚠️ 您没有权限使用此功能。请升级账户或使用邀请码激活。');
+          return;
+        }
+
+        // 收集参考图片（优先使用 content 中保存的，否则从上游节点获取）
+        const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+        const upstreamImages: string[] = [];
+        upstreamNodes.forEach((n) => {
+          // 🔧 修复：同一上游节点可能有多条连接（用户多选图片），用 filter 取全部
+          const incomingConnections = connections.filter(c => c.targetId === node.id && c.sourceId === n.id);
+
+          if (n.content.uploadedUrls && Array.isArray(n.content.uploadedUrls)) {
+            const urls = n.content.uploadedUrls;
+            if (incomingConnections.length > 0) {
+              incomingConnections.forEach(conn => {
+                const index = Math.min(conn.imageIndex ?? 0, urls.length - 1);
+                upstreamImages.push(urls[index]);
+              });
+            } else {
+              // 没有带 imageIndex 的连接，取第一张
+              if (urls.length > 0) upstreamImages.push(urls[0]);
+            }
+          } else if (n.content.outputImage) {
+            upstreamImages.push(n.content.outputImage);
+          } else if (getNodeOutputImage(n)) {
+            upstreamImages.push(getNodeOutputImage(n)!);
+          }
+        });
+
+        if (upstreamImages.length > 9) {
+          alert('图片数量超过AI模型规定数量，AI模型只支持9张不同图片。');
+          return;
+        }
+
+        const referenceImages: string[] = node.content.referenceImages && node.content.referenceImages.length > 0
+          ? node.content.referenceImages
+          : upstreamImages.slice(0, 9);
+
+        if (referenceImages.length === 0) {
+          alert('请先连接上游节点或添加参考图片（至少1张）');
+          return;
+        }
+
+        const rawPrompt = node.content.prompt || '';
+        const videoStyle = node.content.videoStyle || '';
+        // 如果选择了风格，将风格前置拼接到提示词
+        const prompt = videoStyle && rawPrompt
+          ? `画面风格：${videoStyle}。${rawPrompt}`
+          : videoStyle
+          ? `画面风格：${videoStyle}。`
+          : rawPrompt;
+        const duration = node.content.duration || 5;
+        const ratio = node.content.ratio || '16:9';
+        const generateAudio = node.content.generateAudio !== false;
+        const model = node.content.model || 'doubao-seedance-2-0-260128';
+
+        // 扣除点数（动态价格：按模型查询每秒单价）
+        const seedanceModelId = model.includes('fast') ? 'doubao-seedance-2-0-fast-260128' : 'doubao-seedance-2-0-260128';
+        const pointsPerSecond = await getDynamicPrice(seedanceModelId);
+        const pointsCost = Math.ceil(duration * pointsPerSecond);
+        const modelName = model.includes('fast') ? 'Seedance 2.0 Fast' : 'Seedance 2.0';
+        const success = await onConsumePoints(pointsCost, `${modelName}生成视频（${duration}秒，${referenceImages.length}张参考图）`);
+        if (!success) return;
+
+        setIsProcessing(true);
+
+        try {
+          const token = localStorage.getItem('dazzling_star_token');
+          if (!token) throw new Error('未登录，请先登录');
+
+          // 构建 content 数组（Seedance 2.0 多模态参考格式）
+          const content: any[] = [];
+
+          // 添加文本提示词（可选）
+          if (prompt.trim()) {
+            content.push({ type: 'text', text: prompt.trim() });
+          }
+
+          // 添加所有参考图（最多9张，role: reference_image）
+          referenceImages.slice(0, 9).forEach((url) => {
+            content.push({
+              type: 'image_url',
+              image_url: { url },
+              role: 'reference_image'
+            });
+          });
+
+          const requestBody = {
+            model,
+            content,
+            duration,
+            ratio,
+            generate_audio: generateAudio,
+            watermark: false
+          };
+
+          console.log('⚡ [地表最强] 提交请求:', JSON.stringify({ model, duration, ratio, imageCount: referenceImages.length }));
+
+          // 调用后端代理
+          let response;
+          let result;
+          let taskId: string | undefined;
+
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+              response = await fetch('/api/proxy/volcano/seedance-multimodal', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Authorization': `Bearer ${token}`
+                },
+                body: JSON.stringify(requestBody)
+              });
+
+              if (!response.ok) {
+                const err = await response.json();
+                throw new Error(err.message || `HTTP ${response.status}`);
+              }
+
+              result = await response.json();
+
+              if (result.data) {
+                taskId = result.data.taskId || result.data.task_id || result.data.id;
+              } else {
+                taskId = result.taskId || result.task_id || result.id;
+              }
+
+              // 如果直接返回了视频URL（同步完成）
+              const directUrl = result.data?.video_url || result.data?.videoUrl || result.video_url;
+              if (result.success && directUrl) {
+                onUpdateContent({
+                  ...node.content,
+                  videos: [{ url: directUrl, prompt, mode: 'multimodal' }],
+                  generatedPrompt: prompt
+                });
+                return;
+              }
+
+              if (result.success && taskId) break;
+              else throw new Error('未返回任务ID');
+
+            } catch (e: any) {
+              if (attempt < 3) await new Promise(r => setTimeout(r, attempt * 2000));
+              else throw e;
+            }
+          }
+
+          if (!taskId) throw new Error('提交任务失败，未获取到任务ID');
+
+          console.log(`⚡ [地表最强] 任务ID: ${taskId}，开始轮询...`);
+
+          // 轮询任务状态
+          let interval = 2000;
+          for (let i = 0; i < 150; i++) {
+            await new Promise(r => setTimeout(r, interval));
+            interval = Math.min(interval * 1.2, 10000);
+
+            // 将网络请求与业务逻辑分开：网络错误继续轮询，业务错误（failed状态）直接抛出
+            let statusData;
+            try {
+              const statusResp = await fetch(`/api/proxy/task/${taskId}`, {
+                headers: { 'Authorization': `Bearer ${token}` }
+              });
+              if (!statusResp.ok) continue;
+              statusData = await statusResp.json();
+            } catch (fetchErr: any) {
+              console.warn('[地表最强] 轮询网络异常，继续等待:', fetchErr.message);
+              continue;
+            }
+
+            console.log(`⚡ [地表最强] 状态 (${i + 1}): ${statusData.status}`);
+
+            if (statusData.status === 'completed' && statusData.resultUrl) {
+              onUpdateContent({
+                ...node.content,
+                videos: [{ url: statusData.resultUrl, prompt, mode: 'multimodal' }],
+                generatedPrompt: prompt
+              });
+
+              // 记录生成历史
+              try {
+                await fetch('/api/generations/record-batch', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+                  body: JSON.stringify({ generations: [{ type: 'video', engine: 'volcano', model, prompt, result_url: statusData.resultUrl, points_consumed: pointsCost, status: 'success' }] })
+                });
+              } catch {}
+
+              return;
+            }
+
+            if (statusData.status === 'failed') {
+              onUpdateContent({ ...node.content, status: 'failed', errorMessage: statusData.errorMessage || '视频生成失败', taskId });
+              throw new Error(statusData.errorMessage || '视频生成失败');
+            }
+            // RUNNING / QUEUED 等其他状态继续轮询
+          }
+
+          throw new Error('生成超时（等待时间过长）');
+
+        } catch (err: any) {
+          console.error('⚡ [地表最强] 生成异常:', err);
+          // 生成失败，退回已扣除的点数
+          await onRefundPoints(pointsCost, `${modelName}视频生成失败退回（${duration}秒）`);
+          if (err.message === 'REAL_PERSON_DETECTED' || (err.message && err.message.includes('REAL_PERSON_DETECTED'))) {
+            alert('⚠️ 生成失败：图片中包含真实人物，已退回点数。\n\n火山引擎平台安全策略禁止对真实人物图片生成视频。\n\n建议改用「动漫」「国漫」「皮克斯」等非真人风格重新生成角色图片后再试。');
+          } else {
+            alert(`${modelName}视频生成失败: ${err.message || '未知错误'}，已退回 ${pointsCost} 点`);
+          }
+        } finally {
+          setIsProcessing(false);
+        }
+
+        return;
+      }
+
+      // 🎬 ZIYOU_VIDEO 节点：多引擎支持（RunningHub + SD2）
+      if (node.type === NodeType.ZIYOU_VIDEO) {
+        const engine = node.content.sd2Engine || 'runninghub';
+        const resolution = (node.content.resolution || '720p').toLowerCase();
+
+        // ===== SD2 引擎路径 =====
+        if (engine === 'sd2') {
+          // SD2 不支持 480p，自动切换
+          if (resolution === '480p') {
+            alert('⚠️ SD2 引擎不支持 480p 分辨率，请切换为 720p 或 1080p，或切换为 RunningHub 引擎。');
+            onUpdateContent({ ...node.content, sd2Engine: 'runninghub', resolution: '720p' });
+            return;
+          }
+
+          const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+          const upstreamImages: string[] = [];
+          upstreamNodes.forEach((n) => {
+            const incomingConnections = connections.filter(c => c.targetId === node.id && c.sourceId === n.id);
+            if (n.content.uploadedUrls && Array.isArray(n.content.uploadedUrls)) {
+              const urls = n.content.uploadedUrls;
+              if (incomingConnections.length > 0) {
+                incomingConnections.forEach(conn => {
+                  const index = Math.min(conn.imageIndex ?? 0, urls.length - 1);
+                  upstreamImages.push(urls[index]);
+                });
+              } else {
+                if (urls.length > 0) upstreamImages.push(urls[0]);
+              }
+            } else if (n.content.outputImage) {
+              upstreamImages.push(n.content.outputImage);
+            } else if (getNodeOutputImage(n)) {
+              upstreamImages.push(getNodeOutputImage(n)!);
+            }
+          });
+
+          const referenceImages: string[] = node.content.referenceImages && node.content.referenceImages.length > 0
+            ? node.content.referenceImages
+            : upstreamImages.slice(0, 9);
+
+          if (referenceImages.length === 0) {
+            alert('请先连接上游节点或添加参考图片（至少1张）');
+            return;
+          }
+
+          const rawPrompt = node.content.prompt || '';
+          const videoStyle = node.content.videoStyle || '';
+          const prompt = videoStyle && rawPrompt
+            ? `画面风格：${videoStyle}。${rawPrompt}`
+            : videoStyle
+            ? `画面风格：${videoStyle}。`
+            : rawPrompt;
+          const duration = typeof node.content.duration === 'string' ? parseInt(node.content.duration, 10) || 4 : (node.content.duration || 4);
+          const ratio = node.content.ratio || '16:9';
+          const model = node.content.sd2Model || 'sd2-720p-fast';
+          const enableSound = node.content.enableSound || 'on';
+          const referenceAudioUrls: string[] = (node.content.referenceAudioUrls && Array.isArray(node.content.referenceAudioUrls))
+            ? node.content.referenceAudioUrls.slice(0, 3)
+            : [];
+
+          // SD2 定价（动态价格：按模型查询每秒单价）
+          const pointsPerSecond = await getDynamicPrice(model);
+          const pointsCost = duration * pointsPerSecond;
+
+          const success = await onConsumePoints(pointsCost, `SD2 生成视频（${duration}秒，${model}）`);
+          if (!success) return;
+
+          setIsProcessing(true);
+
+          try {
+            const requestBody: any = {
+              model,
+              prompt,
+              duration,
+              metadata: {
+                modeType: referenceImages.length > 0 ? 'image2video' : 'text2video',
+                ratio,
+                enableSound,
+              }
+            };
+
+            if (referenceImages.length > 0) {
+              requestBody.images = referenceImages;
+            }
+
+            if (referenceAudioUrls.length > 0) {
+              requestBody.audios = referenceAudioUrls;
+            }
+
+            console.log('🎬 [SD2] 提交任务:', JSON.stringify({
+              model,
+              prompt: prompt.substring(0, 100),
+              duration,
+              imageCount: requestBody.images?.length || 0,
+            }));
+
+            const token = localStorage.getItem('dazzling_star_token');
+            const response = await fetch('/api/sd2/video/submit', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`,
+              },
+              body: JSON.stringify(requestBody),
+            });
+
+            const result = await response.json();
+            if (!result.success) throw new Error(result.message || '提交失败');
+
+            const taskId = result.data.id;
+            if (!taskId) throw new Error('未获取到任务ID');
+
+            console.log('🎬 [SD2] 任务已创建:', taskId);
+            onUpdateContent({ ...node.content, taskId, status: 'processing' });
+
+            // 轮询（5秒间隔，支持页面刷新后恢复）
+            let pollTimeout: any;
+            const pollStart = Date.now();
+            const MAX_POLL_MS = 15 * 60 * 1000; // 15 分钟超时
+
+            const pollSD2 = async () => {
+              for (let i = 0; i < 180; i++) {
+                if (!isMountedRef.current) return;
+
+                // 超时检查
+                if (Date.now() - pollStart > MAX_POLL_MS) {
+                  onUpdateContent({ ...node.content, status: 'failed', errorMessage: '生成超时（已等待15分钟）', taskId });
+                  setIsProcessing(false);
+                  return;
+                }
+
+                await new Promise(r => setTimeout(r, 5000));
+
+                try {
+                  const statusResp = await fetch(`/api/sd2/video/status/${taskId}`, {
+                    headers: { 'Authorization': `Bearer ${token}` },
+                  });
+
+                  if (!statusResp.ok) continue;
+                  const statusData = await statusResp.json();
+
+                  if (statusData.status === 'completed') {
+                    const videoUrl = statusData.metadata?.url;
+                    if (videoUrl) {
+                      onUpdateContent({
+                        ...node.content,
+                        videos: [{ url: videoUrl, prompt, mode: 'sd2' }],
+                        status: 'completed',
+                        taskId,
+                      });
+                      console.log('✅ [SD2] 完成:', videoUrl);
+
+                      // 自动保存生成的视频到服务器
+                      autoSaveGeneratedMedia({
+                        mediaUrl: videoUrl,
+                        mediaType: 'video',
+                        nodeType: node.type,
+                        nodeId: node.id,
+                      }).catch(() => {});
+                    }
+                    setIsProcessing(false);
+                    return;
+                  }
+
+                  if (statusData.status === 'failed') {
+                    const errMsg = statusData.error?.message || statusData.error?.detail || statusData.message || '生成失败';
+                    // 根据错误内容提供更详细的用户提示
+                    let userFriendlyMsg = errMsg;
+                    if (errMsg.includes('image') || errMsg.includes('picture') || errMsg.includes('图片')) {
+                      userFriendlyMsg = `图片处理失败: ${errMsg}\n\n建议：\n1. 检查参考图片是否为有效格式（JPG/PNG）\n2. 尝试更换图片或使用其他图片源节点\n3. 检查图片URL是否可访问`;
+                    } else if (errMsg.includes('timeout') || errMsg.includes('timeout')) {
+                      userFriendlyMsg = `请求超时: ${errMsg}\n\n建议：\n1. 网络不稳定导致请求超时\n2. SD2 服务响应缓慢\n3. 请稍后重试`;
+                    } else if (errMsg.includes('model') || errMsg.includes('model')) {
+                      userFriendlyMsg = `模型异常: ${errMsg}\n\n建议：\n1. 当前模型可能不可用\n2. 尝试切换不同的模型或分辨率\n3. 稍后重试`;
+                    } else if (errMsg.includes('quota') || errMsg.includes('limit') || errMsg.includes('超出')) {
+                      userFriendlyMsg = `超出限制: ${errMsg}\n\n建议：\n1. 检查 API Key 额度是否充足\n2. 检查单次请求限制\n3. 联系管理员充值`;
+                    } else if (errMsg.includes('auth') || errMsg.includes('token') || errMsg.includes('key')) {
+                      userFriendlyMsg = `认证失败: ${errMsg}\n\n建议：\n1. SD2 API Key 可能已过期\n2. 检查 token 配置\n3. 联系管理员重新配置`;
+                    }
+                    throw new Error(userFriendlyMsg);
+                  }
+
+                  // in_progress / queued 继续轮询
+                } catch (pollErr) {
+                  console.error('[SD2] 轮询失败:', pollErr);
+                }
+              }
+              throw new Error('生成超时');
+            };
+
+            await pollSD2();
+
+          } catch (err: any) {
+            console.error('[SD2] 生成异常:', err);
+            await onRefundPoints(pointsCost, `SD2 视频生成失败退回`);
+            onUpdateContent({ ...node.content, status: 'failed', errorMessage: err.message });
+            alert(`SD2 生成失败: ${err.message}`);
+            setIsProcessing(false);
+          }
+
+          return;
+        }
+
+        // ===== RunningHub 引擎路径（现有逻辑不变） =====
+        {
+          const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+          const upstreamImages: string[] = [];
+          upstreamNodes.forEach((n) => {
+            const incomingConnections = connections.filter(c => c.targetId === node.id && c.sourceId === n.id);
+            if (n.content.uploadedUrls && Array.isArray(n.content.uploadedUrls)) {
+              const urls = n.content.uploadedUrls;
+              if (incomingConnections.length > 0) {
+                incomingConnections.forEach(conn => {
+                  const index = Math.min(conn.imageIndex ?? 0, urls.length - 1);
+                  upstreamImages.push(urls[index]);
+                });
+              } else {
+                if (urls.length > 0) upstreamImages.push(urls[0]);
+              }
+            } else if (n.content.outputImage) {
+              upstreamImages.push(n.content.outputImage);
+            } else if (getNodeOutputImage(n)) {
+              upstreamImages.push(getNodeOutputImage(n)!);
+            }
+          });
+
+          if (upstreamImages.length > 9) {
+            alert('图片数量超过AI模型规定数量，AI模型只支持9张不同图片。');
+            return;
+          }
+
+          const referenceImages: string[] = node.content.referenceImages && node.content.referenceImages.length > 0
+            ? node.content.referenceImages
+            : upstreamImages.slice(0, 9);
+
+          if (referenceImages.length === 0) {
+            alert('请先连接上游节点或添加参考图片（至少1张）');
+            return;
+          }
+
+          const rawPrompt = node.content.prompt || '';
+          const videoStyle = node.content.videoStyle || '';
+          // 如果选择了风格，将风格前置拼接到提示词
+          const prompt = videoStyle && rawPrompt
+            ? `画面风格：${videoStyle}。${rawPrompt}`
+            : videoStyle
+            ? `画面风格：${videoStyle}。`
+            : rawPrompt;
+          const runResolution = (node.content.resolution || '480p').toLowerCase();
+          const duration = typeof node.content.duration === 'string' ? parseInt(node.content.duration, 10) || 5 : (node.content.duration || 5);
+          const ratio = node.content.ratio || '16:9';
+          // 支持 referenceVideoUrl（旧格式，单个视频）和 referenceVideoUrls（新格式，数组）
+          const referenceVideoUrl = node.content.referenceVideoUrl || '';
+          const referenceVideoUrls: string[] = (node.content.referenceVideoUrls && Array.isArray(node.content.referenceVideoUrls))
+            ? node.content.referenceVideoUrls.slice(0, 3)
+            : referenceVideoUrl ? [referenceVideoUrl] : [];
+          // 支持 referenceAudioUrl（旧格式，单个音频）和 referenceAudioUrls（新格式，数组）
+          const referenceAudioUrl = node.content.referenceAudioUrl || '';
+          const referenceAudioUrls: string[] = (node.content.referenceAudioUrls && Array.isArray(node.content.referenceAudioUrls))
+            ? node.content.referenceAudioUrls.slice(0, 3)
+            : referenceAudioUrl ? [referenceAudioUrl] : [];
+          const generateAudio = node.content.generateAudio !== false;
+          const skip_error = node.content.skip_error === true;
+          const seed = node.content.seed ?? 0;
+
+          // RunningHub 引擎：从数据库查询价格（不再使用 fallback 映射）
+          const runningHubModelId = `runninghub-${runResolution}`;
+          const pointsPerSecond = await getDynamicPrice(runningHubModelId);
+          const finalPerSecond = pointsPerSecond !== 50 ? pointsPerSecond : 1000;
+          const pointsCost = Math.ceil(duration * finalPerSecond);
+          const success = await onConsumePoints(pointsCost, `真人模型生成视频（${runResolution}，${duration}秒，${referenceImages.length}张参考图，${referenceVideoUrls.length}个参考视频，${referenceAudioUrls.length}个参考音频）`);
+          if (!success) return;
+
+          setIsProcessing(true);
+
+          let refunded = false; // 防止双重退回点数（提升到 try/catch 外层以便 catch 可访问）
+
+          try {
+            // RunningHub ComfyUI 工作流调用（workflowId: 2045866775056748546，支持留空/真人/全参）
+            const nodeInfoList: Array<{ nodeId: string; fieldName: string; fieldValue: string }> = [];
+
+            // 节点36-44：LoadImage（第1-9张参考图）
+            const imageNodeIds = ['36', '37', '38', '39', '40', '41', '42', '43', '44'];
+            for (let i = 0; i < referenceImages.length && i <= 8; i++) {
+              nodeInfoList.push({ nodeId: imageNodeIds[i], fieldName: 'image', fieldValue: referenceImages[i] || '' });
+            }
+
+            // 节点54-56：LoadVideo（第1-3个参考视频，可选）
+            const videoNodeIds = ['54', '55', '56'];
+            for (let i = 0; i < referenceVideoUrls.length && i <= 2; i++) {
+              nodeInfoList.push({ nodeId: videoNodeIds[i], fieldName: 'file', fieldValue: referenceVideoUrls[i] || '' });
+            }
+
+            // 节点57-59：LoadAudio（第1-3个参考音频，可选）
+            const audioNodeIds = ['57', '58', '59'];
+            for (let i = 0; i < referenceAudioUrls.length && i <= 2; i++) {
+              nodeInfoList.push({ nodeId: audioNodeIds[i], fieldName: 'audio', fieldValue: referenceAudioUrls[i] || '' });
+            }
+
+            // 节点1：RH_RhartVideoSparkvideo20MultimodalVideo（主生成节点参数）
+            if (prompt) {
+              nodeInfoList.push({ nodeId: '1', fieldName: 'prompt', fieldValue: prompt });
+            }
+            nodeInfoList.push({ nodeId: '1', fieldName: 'resolution', fieldValue: runResolution });
+            nodeInfoList.push({ nodeId: '1', fieldName: 'duration', fieldValue: String(duration) });
+            nodeInfoList.push({ nodeId: '1', fieldName: 'ratio', fieldValue: ratio });
+            nodeInfoList.push({ nodeId: '1', fieldName: 'generateAudio', fieldValue: String(generateAudio) });
+            nodeInfoList.push({ nodeId: '1', fieldName: 'real_person_mode', fieldValue: 'true' });
+            nodeInfoList.push({ nodeId: '1', fieldName: 'conversion_slots', fieldValue: 'all' });
+            nodeInfoList.push({ nodeId: '1', fieldName: 'skip_error', fieldValue: String(skip_error) });
+            if (seed !== undefined && seed !== 0) {
+              nodeInfoList.push({ nodeId: '1', fieldName: 'seed', fieldValue: String(seed) });
+            }
+
+            console.log('🎬 [真人模型] 提交工作流任务:', JSON.stringify({
+              workflowId: '2045866775056748546',
+              nodeCount: nodeInfoList.length,
+              prompt: prompt.substring(0, 100),
+              imageCount: referenceImages.length,
+              videoCount: referenceVideoUrls.length,
+              audioCount: referenceAudioUrls.length,
+              resolution: runResolution,
+              duration,
+              ratio,
+              generateAudio,
+              seed,
+              skip_error,
+            }));
+
+            const response = await fetch('/api/proxy/runninghub/workflow/create', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                workflowId: '2045866775056748546',
+                nodeInfoList,
+              })
+            });
+
+            if (!response.ok) {
+              const error = await response.json();
+              throw new Error(error.message || '创建 Seedance 2.0 真人模型任务失败');
+            }
+
+            const result = await response.json();
+            const taskId = result.taskId || result.task_id || result.data?.taskId || result.data?.task_id;
+            if (!taskId) throw new Error('API未返回taskId，请检查后台日志');
+            console.log('🎬 [Seedance 2.0 真人模型] 任务已创建:', taskId, '状态:', result.status);
+
+            onUpdateContent({ ...node.content, taskId, status: 'processing' });
+
+            const MAX_WAIT_MS = 900 * 1000; // 最长等待900秒（15分钟）
+            const pollStartTime = Date.now();
+            const pollInterval = setInterval(async () => {
+              // 组件已卸载，清理定时器并退出
+              if (!isMountedRef.current) {
+                clearInterval(pollInterval);
+                return;
+              }
+
+              // 超时检查：超过900秒则终止
+              if (Date.now() - pollStartTime > MAX_WAIT_MS) {
+                clearInterval(pollInterval);
+                console.warn('[Seedance 2.0 真人模型] 等待超时（900秒）');
+                if (!refunded) {
+                  refunded = true;
+                  await onRefundPoints(pointsCost, `真人模型视频生成超时退回（${runResolution}，${duration}秒）`);
+                }
+                onUpdateContent({ ...node.content, status: 'failed', errorMessage: `生成超时（已等待15分钟），已退回 ${pointsCost} 点。可能原因：RunningHub 队列过长、工作流配置异常或目标服务不可用。`, taskId });
+                setIsProcessing(false);
+                alert(`⏱️ 生成超时（15分钟）\n已退回 ${pointsCost} 点\n\n可能原因：\n• RunningHub 队列过长\n• 工作流配置异常\n• 目标服务不可用\n\n请稍后重试或更换引擎。`);
+                return;
+              }
+
+              try {
+                const statusResponse = await fetch('/api/proxy/runninghub/query', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ taskId })
+                });
+                if (!statusResponse.ok) return;
+
+                const task = await statusResponse.json();
+                console.log('📊 [Seedance 2.0 真人模型] 状态:', task.status);
+
+                if (task.status === 'SUCCESS' && task.results && task.results.length > 0) {
+                  clearInterval(pollInterval);
+                  const videoResult = task.results.find((r: any) => r.outputType === 'mp4') || task.results[0];
+                  const videoUrl = videoResult.url;
+                  onUpdateContent({ ...node.content, videos: [{ url: videoUrl, prompt }], status: 'completed', taskId });
+                  console.log('✅ [Seedance 2.0 真人模型] 完成:', videoUrl);
+
+                  // 自动保存生成的视频到服务器
+                  if (videoUrl) {
+                    autoSaveGeneratedMedia({
+                      mediaUrl: videoUrl,
+                      mediaType: 'video',
+                      nodeType: node.type,
+                      nodeId: node.id,
+                    }).catch(() => {});
+                  }
+
+                  setIsProcessing(false);
+                } else if (task.status === 'FAILED') {
+                  clearInterval(pollInterval);
+                  if (!refunded) {
+                    refunded = true;
+                    const rawErrMsg = task.errorMessage || task.message || task.error || '真人模型生成失败';
+                    // 根据错误内容提供更详细的用户提示
+                    let userFriendlyMsg = rawErrMsg;
+                    let suggestedActions = '';
+
+                    if (rawErrMsg.includes('image') || rawErrMsg.includes('picture') || rawErrMsg.includes('图片') || rawErrMsg.includes('load')) {
+                      suggestedActions = '\n\n建议：\n1. 检查参考图片是否为有效格式（JPG/PNG）\n2. 尝试更换图片或使用其他图片源节点\n3. 检查图片URL是否可访问';
+                    } else if (rawErrMsg.includes('timeout') || rawErrMsg.includes('timeout')) {
+                      suggestedActions = '\n\n建议：\n1. 网络不稳定导致请求超时\n2. RunningHub 服务响应缓慢\n3. 请稍后重试';
+                    } else if (rawErrMsg.includes('model') || rawErrMsg.includes('workflow') || rawErrMsg.includes('节点')) {
+                      suggestedActions = '\n\n建议：\n1. 当前工作流或模型可能配置异常\n2. 尝试切换不同的模型或分辨率\n3. 联系管理员检查工作流配置';
+                    } else if (rawErrMsg.includes('quota') || rawErrMsg.includes('limit') || rawErrMsg.includes('超出') || rawErrMsg.includes('balance')) {
+                      suggestedActions = '\n\n建议：\n1. RunningHub API 额度不足\n2. 检查单次请求限制\n3. 联系管理员充值或更换 API Key';
+                    } else if (rawErrMsg.includes('auth') || rawErrMsg.includes('token') || rawErrMsg.includes('key') || rawErrMsg.includes('permission')) {
+                      suggestedActions = '\n\n建议：\n1. RunningHub API Key 可能已过期或失效\n2. 检查 token 配置\n3. 联系管理员重新配置';
+                    } else if (rawErrMsg.includes('video') || rawErrMsg.includes('video')) {
+                      suggestedActions = '\n\n建议：\n1. 参考视频格式可能不兼容\n2. 尝试移除参考视频单独测试\n3. 检查视频文件大小是否超限';
+                    } else if (rawErrMsg.includes('prompt') || rawErrMsg.includes('content')) {
+                      suggestedActions = '\n\n建议：\n1. 提示词可能包含敏感词或特殊字符\n2. 尝试简化提示词内容\n3. 移除过长的描述后重试';
+                    } else {
+                      suggestedActions = '\n\n建议：\n1. 请稍后重试\n2. 如问题持续，请联系技术支持';
+                    }
+
+                    const errMsg = `${rawErrMsg}${suggestedActions}`;
+                    onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
+                    await onRefundPoints(pointsCost, `真人模型视频生成失败退回（${runResolution}，${duration}秒）`);
+                    alert(`🎬 真人模型生成失败\n已退回 ${pointsCost} 点\n\n错误详情：\n${errMsg}`);
+                  }
+                  setIsProcessing(false);
+                }
+                // RUNNING / QUEUED 继续等待
+              } catch (pollError) {
+                console.error('[Seedance 2.0 真人模型] 轮询失败:', pollError);
+              }
+            }, 30000); // 每30秒轮询一次
+
+          } catch (err) {
+            console.error('[Seedance 2.0 真人模型] 生成异常:', err);
+            // 生成失败，退回已扣除的点数（检查是否已退回）
+            if (!refunded) {
+              refunded = true;
+              await onRefundPoints(pointsCost, `真人模型视频生成失败退回（${runResolution}，${duration}秒）`);
+            }
+            alert(`真人模型生成失败: ${(err as any).message || '未知错误'}，已退回 ${pointsCost} 点`);
+            setIsProcessing(false);
+          }
+
+          return;
+        }
+      }
+    } catch (err: any) {
       console.error("❌ [NodeCard] handleAction 异常:", err);
+      const msg = err?.message || '';
+      if (msg.includes('内容安全审核未通过') || msg.includes('IMAGE_SAFETY')) {
+        alert('⚠️ 图片生成失败：内容安全审核未通过\n\n当前提示词触发了 Gemini 安全过滤，常见原因：\n• 提示词描述了真实人脸或写实人物\n• 包含敏感人物动作描述\n\n建议：\n1. 修改提示词，减少写实人物的具体描述\n2. 尝试将风格改为「动漫」「国漫」等非真人风格\n3. 移除提示词中含有 real human / photorealistic 等词汇后重试');
+      }
     } finally {
       console.log('🔚 [NodeCard] finally 块执行');
       setIsProcessing(false);
@@ -1905,13 +3206,16 @@ const NodeCard: React.FC<NodeCardProps> = ({
     [NodeType.CHARACTER]: 'purple',
     [NodeType.SCENE]: 'green',
     [NodeType.BLEND]: 'orange',
-    [NodeType.DIRECTOR]: 'red',
     [NodeType.STORYBOARD]: 'indigo',
     [NodeType.IMAGE_EDIT]: 'pink',
     [NodeType.SUPER_RES]: 'yellow',
     [NodeType.DETAIL_REFINE]: 'violet',
+    [NodeType.MULTI_ANGLE]: 'teal',
     [NodeType.UPLOAD]: 'cyan',
     [NodeType.VIDEO]: 'emerald',
+    [NodeType.SEEDANCE_MULTIMODAL]: 'rose',
+    [NodeType.ZIYOU_VIDEO]: 'amber',
+    [NodeType.POSITION_CONTROL]: 'cyan',
   }[node.type] || 'gray';
 
   // 获取预览图片列表的辅助函数
@@ -1921,28 +3225,55 @@ const NodeCard: React.FC<NodeCardProps> = ({
     if (node.type === NodeType.BLEND) {
       // 溶图节点：分成人物、场景和上传
       const characterImages = upstreamNodes
-        .filter(n => n.type === NodeType.CHARACTER && n.content.image)
-        .map((n, idx) => ({ url: n.content.image, label: `角色${idx + 1}`, type: 'character' }));
+        .filter(n => n.type === NodeType.CHARACTER && getNodeOutputImage(n))
+        .map((n, idx) => ({ url: getNodeOutputImage(n)!, label: `角色${idx + 1}`, type: 'character' }));
 
       const sceneImages = upstreamNodes
-        .filter(n => n.type === NodeType.SCENE && n.content.image)
-        .map((n, idx) => ({ url: n.content.image, label: `场景${idx + 1}`, type: 'scene' }));
+        .filter(n => n.type === NodeType.SCENE && getNodeOutputImage(n))
+        .map((n, idx) => ({ url: getNodeOutputImage(n)!, label: `场景${idx + 1}`, type: 'scene' }));
 
       const uploadImages = upstreamNodes
         .filter(n => n.type === NodeType.UPLOAD && n.content.image)
         .map((n, idx) => ({ url: n.content.image, label: `上传${idx + 1}`, type: 'upload' }));
 
       return [...characterImages, ...sceneImages, ...uploadImages];
-    } else if (node.type === NodeType.DIRECTOR || node.type === NodeType.STORYBOARD) {
-      // 导演和分镜节点：显示上游图片
-      return upstreamNodes
-        .filter(n => n.content.image)
-        .map((n, idx) => ({ url: n.content.image, label: `输入${idx + 1}` }));
+    } else if (node.type === NodeType.STORYBOARD) {
+      // 分镜节点：显示上游图片
+      const inputImages: Array<{ url: string; label: string }> = [];
+
+      upstreamNodes.forEach((n, idx) => {
+        // 🔧 支持多种图片源
+        if (n.content.uploadedUrls && n.content.uploadedUrls.length > 0) {
+          // 来自上传下载节点：显示所有上传的图片
+          n.content.uploadedUrls.forEach((url: string, imgIdx: number) => {
+            inputImages.push({ url, label: `上传${idx + 1}-${imgIdx + 1}` });
+          });
+        } else if (n.content.upscaledImages && n.content.upscaledImages.length > 0) {
+          // 来自超分节点：显示所有超分图片
+          n.content.upscaledImages.forEach((url: string, imgIdx: number) => {
+            inputImages.push({ url, label: `超分${idx + 1}-${imgIdx + 1}` });
+          });
+        } else if (n.content.croppedImages && n.content.croppedImages.length > 0) {
+          // 来自图片编辑节点：显示所有裁切图片
+          n.content.croppedImages.forEach((url: string, imgIdx: number) => {
+            inputImages.push({ url, label: `编辑${idx + 1}-${imgIdx + 1}` });
+          });
+        } else if (n.content.outputImage) {
+          // 来自细节重绘节点：显示输出图片
+          inputImages.push({ url: n.content.outputImage, label: `重绘${idx + 1}` });
+        } else if (getNodeOutputImage(n)) {
+          // 单张图片（角色/场景/溶图/导演工作台），角色/场景/物品节点支持回退参考图
+          inputImages.push({ url: getNodeOutputImage(n)!, label: `输入${idx + 1}` });
+        }
+      });
+
+      return inputImages;
     } else if (node.type === NodeType.IMAGE_EDIT) {
       // 图片编辑节点：显示输入的9宫格图片
-      const upstreamWithImage = upstreamNodes.find(n => n.content.image);
-      if (upstreamWithImage?.content.image) {
-        return [{ url: upstreamWithImage.content.image, label: '9宫格' }];
+      const upstreamWithImage = upstreamNodes.find(n => getNodeOutputImage(n));
+      if (upstreamWithImage) {
+        const img = getNodeOutputImage(upstreamWithImage)!;
+        return [{ url: img, label: '9宫格' }];
       }
       return [];
     } else if (node.type === NodeType.SUPER_RES) {
@@ -1952,9 +3283,31 @@ const NodeCard: React.FC<NodeCardProps> = ({
       }
       return [];
     } else if (node.type === NodeType.UPLOAD) {
-      // 上传节点：显示上游节点的图片
+      // 上传节点：优先显示自己上传后的图片，如果没有则显示上游节点的图片
       const uploadImages: Array<{ url: string; label: string }> = [];
 
+      // 🔧 修复：同时支持 uploadedUrls（URL）、downloadedImages（下载的Base64）和 inputImages（Base64）
+      if (node.content.uploadedUrls && node.content.uploadedUrls.length > 0) {
+        // 优先显示上传后的 URL
+        node.content.uploadedUrls.forEach((url: string, imgIdx: number) => {
+          uploadImages.push({ url, label: `已上传${imgIdx + 1}` });
+        });
+        return uploadImages;
+      } else if (node.content.downloadedImages && node.content.downloadedImages.length > 0) {
+        // 其次显示下载压缩后的 Base64 图片
+        node.content.downloadedImages.forEach((url: string, imgIdx: number) => {
+          uploadImages.push({ url, label: `已下载${imgIdx + 1}` });
+        });
+        return uploadImages;
+      } else if (node.content.inputImages && node.content.inputImages.length > 0) {
+        // 最后显示输入的 Base64 图片
+        node.content.inputImages.forEach((url: string, imgIdx: number) => {
+          uploadImages.push({ url, label: `输入${imgIdx + 1}` });
+        });
+        return uploadImages;
+      }
+
+      // 如果还没有上传或下载完成，显示上游节点的图片（输入预览）
       upstreamNodes.forEach((n, nodeIdx) => {
         // 检查各种可能的图片源
         if (n.content.upscaledImages && n.content.upscaledImages.length > 0) {
@@ -1975,14 +3328,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
         } else if (n.content.outputImage) {
           // 🆕 来自细节重绘节点
           uploadImages.push({ url: n.content.outputImage, label: `重绘${nodeIdx + 1}` });
-        } else if (n.content.image) {
-          // 单张图片（角色/场景/溶图/导演工作台/分镜）
+        } else if (getNodeOutputImage(n)) {
+          // 单张图片（角色/场景/溶图/导演工作台/分镜），角色/场景/物品节点支持回退参考图
           const nodeType = n.type === NodeType.CHARACTER ? '角色' :
                           n.type === NodeType.SCENE ? '场景' :
                           n.type === NodeType.BLEND ? '溶图' :
-                          n.type === NodeType.DIRECTOR ? '导演' :
                           n.type === NodeType.STORYBOARD ? '分镜' : '图';
-          uploadImages.push({ url: n.content.image, label: `${nodeType}${nodeIdx + 1}` });
+          uploadImages.push({ url: getNodeOutputImage(n)!, label: `${nodeType}${nodeIdx + 1}` });
         }
       });
 
@@ -2018,7 +3370,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
       // 从上游节点获取图片（连接阶段使用）
       const upstreamWithImage = upstreamNodes.find(n =>
-        n.content.image ||
+        getNodeOutputImage(n) ||
         n.content.uploadedUrls?.length > 0 ||
         n.content.outputImage
       );
@@ -2038,12 +3390,45 @@ const NodeCard: React.FC<NodeCardProps> = ({
         if (upstreamWithImage.content.outputImage) {
           return [{ url: upstreamWithImage.content.outputImage, label: '输入图', type: 'input' }];
         }
-        // 最后使用 image（通用图片字段）
-        if (upstreamWithImage.content.image) {
-          return [{ url: upstreamWithImage.content.image, label: '输入图', type: 'input' }];
+        // 最后使用有效输出图片（含参考图回退）
+        const effectiveImage = getNodeOutputImage(upstreamWithImage);
+        if (effectiveImage) {
+          return [{ url: effectiveImage, label: '输入图', type: 'input' }];
         }
       }
 
+      return [];
+    } else if (node.type === NodeType.MULTI_ANGLE) {
+      // 多角度调整节点：显示输入图片
+      if (node.content.inputImage) {
+        return [{ url: node.content.inputImage, label: '输入图', type: 'input' }];
+      }
+      const upstreamWithImage = upstreamNodes.find(n =>
+        getNodeOutputImage(n) ||
+        n.content.uploadedUrls?.length > 0 ||
+        n.content.outputImage
+      );
+      if (upstreamWithImage) {
+        const incomingConnection = connections.find(c => c.targetId === node.id && c.sourceId === upstreamWithImage.id);
+        const imageIndex = incomingConnection?.imageIndex ?? 0;
+        if (upstreamWithImage.content.uploadedUrls?.length > 0) {
+          const urls = upstreamWithImage.content.uploadedUrls;
+          return [{ url: urls[Math.min(imageIndex, urls.length - 1)], label: '输入图', type: 'input' }];
+        }
+        if (upstreamWithImage.content.outputImage) {
+          return [{ url: upstreamWithImage.content.outputImage, label: '输入图', type: 'input' }];
+        }
+        const effectiveImage = getNodeOutputImage(upstreamWithImage);
+        if (effectiveImage) {
+          return [{ url: effectiveImage, label: '输入图', type: 'input' }];
+        }
+      }
+      return [];
+    } else if (node.type === NodeType.POSITION_CONTROL) {
+      // 3D站位控制节点：显示导出的视角图
+      if (node.content.exports?.currentViewImage) {
+        return [{ url: `data:image/png;base64,${node.content.exports.currentViewImage.data}`, label: '视角图', type: 'position_view' }];
+      }
       return [];
     }
 
@@ -2052,8 +3437,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
   const previewImages = getPreviewImages();
 
+  // 视频节点有素材管理面板时，不显示上方缩略图（由素材面板展示）
+  const hasMaterialPanel = node.type === NodeType.VIDEO && !!materialPanels?.get(node.id);
+
   // 根据保存的顺序排列预览图片
   const orderedPreviewImages = (() => {
+    if (hasMaterialPanel) return []; // 有素材面板则不显示
     const imageOrder = node.content.imageOrder;
     if (!imageOrder || imageOrder.length !== previewImages.length) {
       // 如果没有保存的顺序，或者顺序不匹配，返回原顺序
@@ -2101,7 +3490,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                           }
                         }}
                       >
-                        <img src={getOptimizedImageUrl(img.url)} alt={img.label} className="w-full h-full object-cover pointer-events-none" />
+                        <img src={getOptimizedImageUrl(img.url)} alt={img.label} loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none" />
                         <div className="absolute bottom-0 left-0 right-0 bg-purple-500/80 text-white text-[8px] font-bold text-center px-1 py-0.5 pointer-events-none">
                           {img.label}
                         </div>
@@ -2134,7 +3523,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                             }
                           }}
                         >
-                          <img src={getOptimizedImageUrl(img.url)} alt={img.label} className="w-full h-full object-cover pointer-events-none" />
+                          <img src={getOptimizedImageUrl(img.url)} alt={img.label} loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none" />
                           <div className="absolute bottom-0 left-0 right-0 bg-green-500/80 text-white text-[8px] font-bold text-center px-1 py-0.5 pointer-events-none">
                             {img.label}
                           </div>
@@ -2169,7 +3558,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                               }
                             }}
                           >
-                            <img src={getOptimizedImageUrl(img.url)} alt={img.label} className="w-full h-full object-cover pointer-events-none" />
+                            <img src={getOptimizedImageUrl(img.url)} alt={img.label} loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none" />
                             <div className="absolute bottom-0 left-0 right-0 bg-cyan-500/80 text-white text-[8px] font-bold text-center px-1 py-0.5 pointer-events-none">
                               {img.label}
                             </div>
@@ -2201,8 +3590,37 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       }
                     }}
                   >
-                    <img src={getOptimizedImageUrl(img.url)} alt={img.label} className="w-full h-full object-cover pointer-events-none" />
+                    <img src={getOptimizedImageUrl(img.url)} alt={img.label} loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none" />
                     <div className="absolute bottom-0 left-0 right-0 bg-violet-500/80 text-white text-[8px] font-bold text-center px-1 py-0.5 pointer-events-none">
+                      {img.label}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : node.type === NodeType.MULTI_ANGLE ? (
+            // 多角度调整节点：青绿色边框，输入图标签
+            <div className="flex flex-col gap-1">
+              <div className="text-[8px] text-teal-400 font-bold">输入</div>
+              <div className="flex flex-row gap-1">
+                {orderedPreviewImages.map((img, idx) => (
+                  <div
+                    key={idx}
+                    className={`relative w-16 h-16 bg-gray-900 rounded border border-teal-500/50 overflow-hidden cursor-pointer transition-all ${draggedIndex === idx ? 'opacity-50 scale-95' : 'hover:border-teal-400'}`}
+                    draggable
+                    onDragStart={(e) => handleDragStart(e, idx)}
+                    onDragOver={handleDragOver}
+                    onDrop={(e) => handleDrop(e, idx)}
+                    onDragEnd={handleDragEnd}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (draggedIndex === null) {
+                        onImageClick(img.url);
+                      }
+                    }}
+                  >
+                    <img src={getOptimizedImageUrl(img.url)} alt={img.label} loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none" />
+                    <div className="absolute bottom-0 left-0 right-0 bg-teal-500/80 text-white text-[8px] font-bold text-center px-1 py-0.5 pointer-events-none">
                       {img.label}
                     </div>
                   </div>
@@ -2227,7 +3645,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   }
                 }}
               >
-                <img src={img.url} alt={img.label} className="w-full h-full object-cover pointer-events-none" />
+                <img src={img.url} alt={img.label} loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none" />
                 <div className="absolute bottom-0 left-0 right-0 bg-gray-800/80 text-white text-[8px] font-bold text-center px-1 py-0.5 pointer-events-none">
                   {img.label}
                 </div>
@@ -2252,13 +3670,17 @@ const NodeCard: React.FC<NodeCardProps> = ({
             {node.type === NodeType.SCRIPT ? '剧本解析' :
              node.type === NodeType.CHARACTER ? '角色生成' :
              node.type === NodeType.SCENE ? '场景生成' :
+             node.type === NodeType.ITEM ? '物品生成' :
              node.type === NodeType.BLEND ? '溶图融合' :
-             node.type === NodeType.DIRECTOR ? '导演工作台' :
              node.type === NodeType.STORYBOARD ? '分镜生成' :
              node.type === NodeType.IMAGE_EDIT ? '图片编辑' :
              node.type === NodeType.SUPER_RES ? '图片超分' :
              node.type === NodeType.DETAIL_REFINE ? '细节重绘' :
-             node.type === NodeType.UPLOAD ? '上传下载' : '视频生成'}
+             node.type === NodeType.MULTI_ANGLE ? '多角度调整' :
+             node.type === NodeType.UPLOAD ? '上传下载' :
+             node.type === NodeType.SEEDANCE_MULTIMODAL ? '⚡ 地表最强' :
+             node.type === NodeType.ZIYOU_VIDEO ? '🎬 真人模型' :
+             node.type === NodeType.POSITION_CONTROL ? '3D站位控制' : '视频生成'}
           </span>
 
           {/* v3.2.0 分镜节点任务统计小角标 */}
@@ -2392,19 +3814,41 @@ const NodeCard: React.FC<NodeCardProps> = ({
           </div>
         )}
 
-        {(node.type === NodeType.CHARACTER || node.type === NodeType.SCENE) && (
+        {(node.type === NodeType.CHARACTER || node.type === NodeType.SCENE || node.type === NodeType.ITEM) && (
           <div className="space-y-3">
-            <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center group shadow-inner">
+            <div
+              className="relative bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center group shadow-inner w-full"
+              style={{ aspectRatio: getNodeAspectRatio(node) }}
+            >
               {node.content.image ? (
                 <>
                   <img
                     src={getOptimizedImageUrl(node.content.image)}
                     alt="Preview"
-                    className="w-full h-full object-cover cursor-pointer"
+                    loading="lazy" decoding="async" className="w-full h-full object-contain cursor-pointer"
                   />
                   <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                     <button
                       onClick={() => onImageClick(node.content.image)}
+                      className="p-2 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
+                    >
+                      <Maximize2 size={18} />
+                    </button>
+                  </div>
+                </>
+              ) : node.content.referenceImage ? (
+                <>
+                  <img
+                    src={getOptimizedImageUrl(node.content.referenceImage)}
+                    alt="参考图输出"
+                    loading="lazy" decoding="async" className="w-full h-full object-contain cursor-pointer"
+                  />
+                  <div className="absolute top-1.5 left-1.5 bg-amber-500/90 text-white text-[8px] font-black px-1.5 py-0.5 rounded">
+                    参考图
+                  </div>
+                  <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                    <button
+                      onClick={() => onImageClick(node.content.referenceImage)}
                       className="p-2 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
                     >
                       <Maximize2 size={18} />
@@ -2432,95 +3876,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
         )}
 
         {node.type === NodeType.BLEND && (
-          <div className="space-y-3">
-            {/* 融合后的图片 */}
-            <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center group shadow-inner">
-              {node.content.image ? (
-                <>
-                  <img
-                    src={getOptimizedImageUrl(node.content.image)}
-                    alt="Blended"
-                    className="w-full h-full object-cover cursor-pointer"
-                    
-                  />
-                  <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                    <button
-                      onClick={() => onImageClick(node.content.image)}
-                      className="p-2 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
-                    >
-                      <Maximize2 size={18} />
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <div className="flex flex-col items-center gap-2 text-gray-700">
-                  <ImageIcon size={40} strokeWidth={1} />
-                  <span className="text-[10px] font-bold uppercase tracking-widest">等待溶图</span>
-                </div>
-              )}
-              {isProcessing && (
-                <div className="absolute inset-0 bg-black/70 backdrop-blur-sm flex flex-col items-center justify-center gap-3">
-                  <ProgressIndicator
-                    progressInfo={node.progressInfo}
-                    defaultMessage="AI 正在融合"
-                    color="orange"
-                  />
-                  <span className="text-[10px] text-gray-500">确保人物场景一致性...</span>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {node.type === NodeType.DIRECTOR && (
-          <div className="space-y-3">
-            {/* 输入图片预览 */}
-            {node.content.inputImage && (
-              <div>
-                <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">原始图片</label>
-                <div className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-800">
-                  <img src={getOptimizedImageUrl(node.content.inputImage)} alt="Input" className="w-full h-full object-cover" />
-                </div>
-              </div>
-            )}
-
-            {/* 调整后的镜头图 */}
-            <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center group shadow-inner">
-              {node.content.image ? (
-                <>
-                  <img
-                    src={getOptimizedImageUrl(node.content.image)}
-                    alt="Director"
-                    className="w-full h-full object-cover cursor-pointer"
-                    
-                  />
-                  <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                    <button
-                      onClick={() => onImageClick(node.content.image)}
-                      className="p-2 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
-                    >
-                      <Maximize2 size={18} />
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <div className="flex flex-col items-center gap-2 text-gray-700">
-                  <ImageIcon size={40} strokeWidth={1} />
-                  <span className="text-[10px] font-bold uppercase tracking-widest">等待生成</span>
-                </div>
-              )}
-              {isProcessing && (
-                <div className="absolute inset-0 bg-black/70 backdrop-blur-sm flex flex-col items-center justify-center gap-3">
-                  <ProgressIndicator
-                    progressInfo={node.progressInfo}
-                    defaultMessage="AI 正在调整镜头"
-                    color="red"
-                  />
-                  <span className="text-[10px] text-gray-500">电影级专业标准...</span>
-                </div>
-              )}
-            </div>
-          </div>
+          <BlendNodeOutput
+            node={node}
+            isProcessing={isProcessing}
+            onImageClick={onImageClick}
+          />
         )}
 
         {node.type === NodeType.STORYBOARD && (
@@ -2529,20 +3889,23 @@ const NodeCard: React.FC<NodeCardProps> = ({
             {node.content.inputImage && (
               <div>
                 <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">原始图片</label>
-                <div className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-800">
-                  <img src={getOptimizedImageUrl(node.content.inputImage)} alt="Input" className="w-full h-full object-cover" />
+                <div
+                  className="relative bg-gray-900 rounded-lg overflow-hidden border border-gray-800 w-full"
+                  style={{ aspectRatio: getNodeAspectRatio(node) }}
+                >
+                  <img src={getOptimizedImageUrl(node.content.inputImage)} alt="Input" loading="lazy" decoding="async" className="w-full h-full object-contain" />
                 </div>
               </div>
             )}
 
-            {/* 9宫格分镜图 */}
+            {/* 9宫格分镜图 - 保持16:9以对齐3x3网格覆盖层 */}
             <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center group shadow-inner">
               {node.content.image ? (
                 <>
                   <img
                     src={getOptimizedImageUrl(node.content.image)}
                     alt="Storyboard"
-                    className="w-full h-full object-cover"
+                    loading="lazy" decoding="async" className="w-full h-full object-cover"
                   />
 
                   {/* 3×3 可点击网格叠加层 - v3.0.5 分镜展开模式 */}
@@ -2636,8 +3999,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
           } else {
             // 自动获取上游节点的9宫格图片
             const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
-            const upstreamWithImage = upstreamNodes.find(n => n.content.image);
-            displayImage = upstreamWithImage?.content.image;
+            const upstreamWithImage = upstreamNodes.find(n => getNodeOutputImage(n));
+            displayImage = upstreamWithImage ? getNodeOutputImage(upstreamWithImage) : undefined;
             imageSource = upstreamWithImage ? `节点: ${upstreamWithImage.type}` : '';
           }
 
@@ -2686,7 +4049,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     <img
                       src={displayImage}
                       alt="Grid"
-                      className="w-full h-full object-cover cursor-pointer"
+                      loading="lazy" decoding="async" className="w-full h-full object-cover cursor-pointer"
                     />
                     {/* 动态网格叠加层 */}
                     <div className={`absolute inset-0 grid gap-0`} style={{ gridTemplateColumns: `repeat(${gridCols}, 1fr)`, gridTemplateRows: `repeat(${gridRows}, 1fr)` }}>
@@ -2733,7 +4096,10 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
             {/* 占位符 - 没有输入图片时显示 */}
             {!displayImage && !node.content.croppedImages && (
-              <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center">
+              <div
+                className="relative bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center w-full"
+                style={{ aspectRatio: getNodeAspectRatio(node) }}
+              >
                 <div className="flex flex-col items-center gap-2 text-gray-700">
                   <ImageIcon size={40} strokeWidth={1} />
                   <span className="text-[10px] font-bold uppercase tracking-widest">等待生成</span>
@@ -2751,7 +4117,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       <img
                         src={getOptimizedImageUrl(img)}
                         alt={`Cropped ${idx + 1}`}
-                        className="w-full h-full object-cover cursor-pointer"
+                        loading="lazy" decoding="async" className="w-full h-full object-cover cursor-pointer"
                         
                       />
                       <div className="absolute top-1 left-1 bg-pink-500 text-white text-[8px] font-black px-1.5 py-0.5 rounded">
@@ -2801,7 +4167,10 @@ const NodeCard: React.FC<NodeCardProps> = ({
           <div className="space-y-3">
             {/* 占位符 - 没有输入图片时显示 */}
             {displayImages.length === 0 && !node.content.upscaledImages && !isProcessing && (
-              <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center">
+              <div
+                className="relative bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center w-full"
+                style={{ aspectRatio: getNodeAspectRatio(node) }}
+              >
                 <div className="flex flex-col items-center gap-2 text-gray-700">
                   <ImageIcon size={40} strokeWidth={1} />
                   <span className="text-[10px] font-bold uppercase tracking-widest">等待生成</span>
@@ -2819,7 +4188,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       <img
                         src={getOptimizedImageUrl(img)}
                         alt={`Input ${idx + 1}`}
-                        className="w-full h-full object-cover cursor-pointer"
+                        loading="lazy" decoding="async" className="w-full h-full object-cover cursor-pointer"
                         
                       />
                       <div className="absolute top-1 left-1 bg-gray-800 text-white text-[8px] font-black px-1.5 py-0.5 rounded">
@@ -2854,7 +4223,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       <img
                         src={getOptimizedImageUrl(img)}
                         alt={`Upscaled ${idx + 1}`}
-                        className="w-full h-full object-cover cursor-pointer"
+                        loading="lazy" decoding="async" className="w-full h-full object-cover cursor-pointer"
                         
                       />
                       <div className="absolute top-1 left-1 bg-yellow-500 text-black text-[8px] font-black px-1.5 py-0.5 rounded">
@@ -2897,29 +4266,32 @@ const NodeCard: React.FC<NodeCardProps> = ({
             {node.content.inputImages && node.content.inputImages.length > 0 && (
               <div>
                 <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">待上传图片 ({node.content.inputImages.length}张)</label>
-                <div className="grid grid-cols-3 gap-2">
-                  {node.content.inputImages.slice(0, 6).map((img: string, idx: number) => (
-                    <div key={idx} className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-800 group">
+                <div className="grid grid-cols-4 gap-1.5">
+                  {node.content.inputImages.slice(0, 12).map((img: string, idx: number) => (
+                    <div key={idx} className="relative aspect-square bg-gray-900 rounded-lg overflow-hidden border border-gray-800 group">
                       <img
                         src={getOptimizedImageUrl(img)}
                         alt={`Input ${idx + 1}`}
-                        className="w-full h-full object-cover cursor-pointer"
-                        
+                        loading="lazy" decoding="async" className="w-full h-full object-cover cursor-pointer"
+
                       />
+                      <div className="absolute top-0.5 left-0.5 bg-black/60 text-white text-[8px] font-bold px-1 py-0.5 rounded leading-none">
+                        {idx + 1}
+                      </div>
                       <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                         <button
                           onClick={() => onImageClick(img)}
-                          className="p-2 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
+                          className="p-1.5 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
                         >
-                          <Maximize2 size={18} />
+                          <Maximize2 size={14} />
                         </button>
                       </div>
                     </div>
                   ))}
                 </div>
-                {node.content.inputImages.length > 6 && (
+                {node.content.inputImages.length > 12 && (
                   <div className="text-[10px] text-gray-500 text-center mt-1">
-                    还有 {node.content.inputImages.length - 6} 张...
+                    还有 {node.content.inputImages.length - 12} 张...
                   </div>
                 )}
               </div>
@@ -2954,28 +4326,41 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     {node.content.successCount} / {node.content.totalCount}
                   </div>
                 </div>
-                <div className="space-y-1.5">
-                  {node.content.uploadedUrls.slice(0, 3).map((url: string, idx: number) => (
-                    <div key={idx} className="flex items-center gap-2 bg-cyan-500/10 border border-cyan-500/20 rounded-lg p-2">
-                      <CheckCircle2 size={14} className="text-cyan-500 flex-shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <div className="text-[10px] text-gray-400 truncate">{url}</div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {node.content.uploadedUrls.slice(0, 12).map((url: string, idx: number) => (
+                    <div key={idx} className="relative aspect-square bg-gray-900 rounded-lg overflow-hidden border border-cyan-500/30 group">
+                      <img
+                        src={url}
+                        alt={`Uploaded ${idx + 1}`}
+                        loading="lazy" decoding="async" className="w-full h-full object-cover"
+                      />
+                      <div className="absolute top-0.5 left-0.5 bg-cyan-500/80 text-white text-[8px] font-bold px-1 py-0.5 rounded leading-none">
+                        {idx + 1}
                       </div>
-                      <button
-                        onClick={() => navigator.clipboard.writeText(url)}
-                        className="p-1 hover:bg-cyan-500/20 rounded text-cyan-400 transition-colors flex-shrink-0"
-                        title="复制URL"
-                      >
-                        <ExternalLink size={12} />
-                      </button>
+                      <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-1">
+                        <button
+                          onClick={() => onImageClick(url)}
+                          className="p-1 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
+                          title="预览"
+                        >
+                          <Maximize2 size={12} />
+                        </button>
+                        <button
+                          onClick={() => navigator.clipboard.writeText(url)}
+                          className="p-1 bg-white/10 backdrop-blur-md rounded-full text-cyan-400 hover:bg-white/20 transition-all"
+                          title="复制URL"
+                        >
+                          <ExternalLink size={12} />
+                        </button>
+                      </div>
                     </div>
                   ))}
-                  {node.content.uploadedUrls.length > 3 && (
-                    <div className="text-[10px] text-gray-500 text-center">
-                      还有 {node.content.uploadedUrls.length - 3} 个URL
-                    </div>
-                  )}
                 </div>
+                {node.content.uploadedUrls.length > 12 && (
+                  <div className="text-[10px] text-gray-500 text-center">
+                    还有 {node.content.uploadedUrls.length - 12} 个URL
+                  </div>
+                )}
               </div>
             )}
 
@@ -2988,39 +4373,42 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     {node.content.downloadedImages.length} 张
                   </div>
                 </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {node.content.downloadedImages.slice(0, 6).map((img: string, idx: number) => (
-                    <div key={idx} className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-purple-500/30 group">
+                <div className="grid grid-cols-4 gap-1.5">
+                  {node.content.downloadedImages.slice(0, 12).map((img: string, idx: number) => (
+                    <div key={idx} className="relative aspect-square bg-gray-900 rounded-lg overflow-hidden border border-purple-500/30 group">
                       <img
                         src={getOptimizedImageUrl(img)}
                         alt={`Downloaded ${idx + 1}`}
-                        className="w-full h-full object-cover cursor-pointer"
-                        
+                        loading="lazy" decoding="async" className="w-full h-full object-cover cursor-pointer"
+
                       />
-                      <div className="absolute top-1 right-1 bg-purple-500 text-white text-[8px] px-1.5 py-0.5 rounded font-bold">
-                        JPG
+                      <div className="absolute top-0.5 left-0.5 bg-purple-500/80 text-white text-[8px] font-bold px-1 py-0.5 rounded leading-none">
+                        {idx + 1}
                       </div>
                       <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                         <button
                           onClick={() => onImageClick(img)}
-                          className="p-2 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
+                          className="p-1.5 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
                         >
-                          <Maximize2 size={18} />
+                          <Maximize2 size={14} />
                         </button>
                       </div>
                     </div>
                   ))}
                 </div>
-                {node.content.downloadedImages.length > 6 && (
+                {node.content.downloadedImages.length > 12 && (
                   <div className="text-[10px] text-gray-500 text-center mt-1">
-                    还有 {node.content.downloadedImages.length - 6} 张...
+                    还有 {node.content.downloadedImages.length - 12} 张...
                   </div>
                 )}
               </div>
             )}
 
             {!isProcessing && (!node.content.inputImages || node.content.inputImages.length === 0) && (!node.content.uploadedUrls || node.content.uploadedUrls.length === 0) && (!node.content.downloadedImages || node.content.downloadedImages.length === 0) && (
-              <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center">
+              <div
+                className="relative bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center w-full"
+                style={{ aspectRatio: getNodeAspectRatio(node) }}
+              >
                 <div className="flex flex-col items-center gap-2 text-gray-700">
                   <ImageIcon size={40} strokeWidth={1} />
                   <span className="text-[10px] font-bold uppercase tracking-widest">等待处理</span>
@@ -3046,8 +4434,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 </label>
                 <div className="grid grid-cols-3 gap-2">
                   {displayImages.slice(0, 6).map((url: string, idx: number) => (
-                    <div key={idx} className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-800 group">
-                      <img src={url} alt={`Input ${idx + 1}`} className="w-full h-full object-cover" />
+                    <div
+                      key={idx}
+                      className="relative bg-gray-900 rounded-lg overflow-hidden border border-gray-800 group w-full"
+                      style={{ aspectRatio: getNodeAspectRatio(node) }}
+                    >
+                      <img src={url} alt={`Input ${idx + 1}`} loading="lazy" decoding="async" className="w-full h-full object-contain" />
                       <div className="absolute top-1 left-1 bg-emerald-500 text-white text-[8px] font-black px-1.5 py-0.5 rounded">
                         图 {idx + 1}
                       </div>
@@ -3089,11 +4481,14 @@ const NodeCard: React.FC<NodeCardProps> = ({
                           打开
                         </a>
                       </div>
-                      <div className="relative aspect-video bg-gray-900 rounded-lg overflow-hidden group">
+                      <div
+                        className="relative bg-gray-900 rounded-lg overflow-hidden group w-full"
+                        style={{ aspectRatio: parseAspectRatio(video.aspectRatio || video.ratio || node.content.aspectRatio || node.content.ratio || '16:9') }}
+                      >
                         <video
                           src={video.url}
                           controls
-                          className="w-full h-full object-cover"
+                          className="w-full h-full object-contain"
                           preload="metadata"
                         />
                         <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
@@ -3148,7 +4543,10 @@ const NodeCard: React.FC<NodeCardProps> = ({
             )}
 
             {!isProcessing && displayImages.length === 0 && (!node.content.videos || node.content.videos.length === 0) && (
-              <div className="relative aspect-video bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center">
+              <div
+                className="relative bg-gray-900 rounded-xl overflow-hidden border border-gray-800 flex items-center justify-center w-full"
+                style={{ aspectRatio: getNodeAspectRatio(node) }}
+              >
                 <div className="flex flex-col items-center gap-2 text-gray-700">
                   <ImageIcon size={40} strokeWidth={1} />
                   <span className="text-[10px] font-bold uppercase tracking-widest">等待生成</span>
@@ -3158,16 +4556,366 @@ const NodeCard: React.FC<NodeCardProps> = ({
           </div>);
         })()}
 
+        {/* 地表最强节点 - Seedance 2.0 多模态参考生视频 */}
+        {node.type === NodeType.SEEDANCE_MULTIMODAL && (() => {
+          // 收集上游所有有图片的节点
+          const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+          const upstreamImages: Array<{ url: string; label: string }> = [];
+          upstreamNodes.forEach((n, idx) => {
+            // 🔧 修复：同一上游节点可能有多条连接（用户多选图片），用 filter 取全部
+            const incomingConnections = connections.filter(c => c.targetId === node.id && c.sourceId === n.id);
+
+            if (n.content.uploadedUrls && Array.isArray(n.content.uploadedUrls)) {
+              const urls = n.content.uploadedUrls;
+              if (incomingConnections.length > 0) {
+                incomingConnections.forEach(conn => {
+                  const index = Math.min(conn.imageIndex ?? 0, urls.length - 1);
+                  upstreamImages.push({ url: urls[index], label: `上传${idx + 1}-${index + 1}` });
+                });
+              } else {
+                // 没有带 imageIndex 的连接，取第一张
+                upstreamImages.push({ url: urls[0], label: `上传${idx + 1}` });
+              }
+            } else if (n.content.outputImage) {
+              upstreamImages.push({ url: n.content.outputImage, label: `重绘${idx + 1}` });
+            } else if (getNodeOutputImage(n)) {
+              const typeLabel = n.type === NodeType.CHARACTER ? '角色' :
+                               n.type === NodeType.SCENE ? '场景' :
+                               n.type === NodeType.BLEND ? '溶图' :
+                               n.type === NodeType.STORYBOARD ? '分镜' : '图';
+              upstreamImages.push({ url: getNodeOutputImage(n)!, label: `${typeLabel}${idx + 1}` });
+            }
+          });
+
+          // 当前选中的参考图（从 content 或上游节点获取）
+          const referenceImages: string[] = node.content.referenceImages && node.content.referenceImages.length > 0
+            ? node.content.referenceImages
+            : upstreamImages.slice(0, 9).map((i: { url: string }) => i.url);
+
+          return (
+            <div className="space-y-3">
+              {/* 参考图预览 */}
+              {referenceImages.length > 0 ? (
+                <div>
+                  <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">
+                    参考图片 ({referenceImages.length}/9)
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {referenceImages.slice(0, 9).map((url: string, idx: number) => (
+                      <div key={idx} className="relative aspect-square bg-gray-900 rounded-lg overflow-hidden border border-rose-500/20 group">
+                        <img src={url} alt={`参考 ${idx + 1}`} loading="lazy" decoding="async" className="w-full h-full object-cover" />
+                        <div className="absolute top-0.5 left-0.5 bg-rose-500 text-white text-[8px] font-black px-1 py-0.5 rounded">
+                          [{idx + 1}]
+                        </div>
+                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-1">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setAnnotationImageUrl(url);
+                              setAnnotationImageIndex(idx);
+                              setAnnotationImageSource('seedance');
+                              setShowAnnotationEditor(true);
+                            }}
+                            className="p-1.5 bg-purple-500/80 backdrop-blur-md rounded-full text-white hover:bg-purple-500 transition-all"
+                            title="标注编辑器"
+                          >
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+                              <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+                            </svg>
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onImageClick(url);
+                            }}
+                            className="p-1.5 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
+                            title="预览"
+                          >
+                            <Maximize2 size="14" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  {referenceImages.length > 9 && (
+                    <div className="text-[10px] text-orange-400 mt-1">最多支持9张，当前只使用前9张</div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-col items-center gap-2 py-6 bg-rose-500/5 border border-rose-500/20 rounded-xl text-center">
+                  <div className="text-[10px] text-gray-600 font-bold uppercase tracking-widest">连接上游节点以添加参考图</div>
+                  <div className="text-[9px] text-gray-700">最多支持 9 张参考图片</div>
+                </div>
+              )}
+
+              {/* 生成的视频列表 */}
+              {node.content.videos && node.content.videos.length > 0 && (
+                <div>
+                  <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">
+                    生成的视频 ({node.content.videos.length}个)
+                  </label>
+                  <div className="space-y-2">
+                    {node.content.videos.map((video: any, idx: number) => (
+                      <div key={idx} className="bg-rose-500/10 border border-rose-500/20 rounded-lg p-3 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <div className="text-[10px] text-rose-400 font-bold">视频 {idx + 1}</div>
+                          <a
+                            href={video.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex items-center gap-1 text-[10px] text-rose-400 hover:text-rose-300 transition-colors"
+                          >
+                            <ExternalLink size={12} />
+                            打开
+                          </a>
+                        </div>
+                        <div
+                          className="relative bg-gray-900 rounded-lg overflow-hidden group w-full"
+                          style={{ aspectRatio: parseAspectRatio(video.aspectRatio || video.ratio || node.content.aspectRatio || node.content.ratio || '16:9') }}
+                        >
+                          {video.mode === 'sd2' && (
+                            <div className="absolute top-1 right-1 bg-blue-500/80 text-white text-[8px] font-bold px-1.5 py-0.5 rounded z-10 pointer-events-none">
+                              SD2
+                            </div>
+                          )}
+                          <video
+                            src={video.url}
+                            controls
+                            className="w-full h-full object-contain"
+                            preload="metadata"
+                          />
+                          <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
+                            <div className="pointer-events-auto">
+                              <button
+                                onClick={() => {
+                                  const videoEl = document.createElement('video');
+                                  videoEl.src = video.url;
+                                  videoEl.controls = true;
+                                  videoEl.autoplay = true;
+                                  videoEl.className = 'max-w-[90vw] max-h-[90vh]';
+                                  const overlay = document.createElement('div');
+                                  overlay.className = 'fixed inset-0 bg-black/80 backdrop-blur-sm z-[9999] flex items-center justify-center';
+                                  overlay.onclick = () => { videoEl.pause(); document.body.removeChild(overlay); };
+                                  overlay.appendChild(videoEl);
+                                  document.body.appendChild(overlay);
+                                  videoEl.onclick = (e: MouseEvent) => e.stopPropagation();
+                                }}
+                                className="p-2 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
+                                title="全屏播放"
+                              >
+                                <Maximize2 size={18} />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                        {video.prompt && (
+                          <div className="text-[9px] text-gray-500 truncate">提示词: {video.prompt}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {isProcessing && (
+                <div className="flex flex-col items-center justify-center gap-2 py-6 bg-rose-500/10 border border-rose-500/20 rounded-lg">
+                  <ProgressIndicator
+                    progressInfo={node.progressInfo}
+                    defaultMessage={(node.content.sd2Engine === 'sd2' ? 'SD2 生成视频中' : 'Seedance 2.0 生成视频中')}
+                    color="rose"
+                  />
+                  <span className="text-[10px] text-gray-500">
+                    {node.content.sd2Engine === 'sd2'
+                      ? 'SD2 引擎运行中，预计1-3分钟...'
+                      : '最强引擎运转中，耐心等待...'}
+                  </span>
+                  {node.content.taskId && (
+                    <span className="text-[9px] text-gray-600 font-mono">任务ID: {node.content.taskId}</span>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Seedance 2.0 真人模型节点 */}
+        {node.type === NodeType.ZIYOU_VIDEO && (() => {
+          const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+          const upstreamImages: Array<{ url: string; label: string }> = [];
+          upstreamNodes.forEach((n, idx) => {
+            const incomingConnections = connections.filter(c => c.targetId === node.id && c.sourceId === n.id);
+            if (n.content.uploadedUrls && Array.isArray(n.content.uploadedUrls)) {
+              const urls = n.content.uploadedUrls;
+              if (incomingConnections.length > 0) {
+                incomingConnections.forEach(conn => {
+                  const index = Math.min(conn.imageIndex ?? 0, urls.length - 1);
+                  upstreamImages.push({ url: urls[index], label: `图${upstreamImages.length + 1}` });
+                });
+              } else {
+                upstreamImages.push({ url: urls[0], label: `图${upstreamImages.length + 1}` });
+              }
+            } else if (n.content.outputImage) {
+              upstreamImages.push({ url: n.content.outputImage, label: `图${upstreamImages.length + 1}` });
+            } else if (getNodeOutputImage(n)) {
+              upstreamImages.push({ url: getNodeOutputImage(n)!, label: `图${upstreamImages.length + 1}` });
+            }
+          });
+
+          const referenceImages: string[] = node.content.referenceImages && node.content.referenceImages.length > 0
+            ? node.content.referenceImages
+            : upstreamImages.slice(0, 9).map((i: { url: string }) => i.url);
+
+          return (
+            <div className="space-y-3">
+              {/* 参考图预览 - 最多9张 */}
+              {referenceImages.length > 0 ? (
+                <div>
+                  <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">
+                    参考图片 ({referenceImages.length}/9)
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {referenceImages.slice(0, 9).map((url: string, idx: number) => (
+                      <div key={idx} className="relative aspect-square bg-gray-900 rounded-lg overflow-hidden border border-amber-500/20 group">
+                        <img src={url} alt={`参考 ${idx + 1}`} loading="lazy" decoding="async" className="w-full h-full object-cover" />
+                        <div className="absolute top-0.5 left-0.5 bg-amber-500 text-white text-[8px] font-black px-1 py-0.5 rounded">
+                          [{idx + 1}]
+                        </div>
+                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-1">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setAnnotationImageUrl(url);
+                              setAnnotationImageIndex(idx);
+                              setAnnotationImageSource('ziyou');
+                              setShowAnnotationEditor(true);
+                            }}
+                            className="p-1.5 bg-purple-500/80 backdrop-blur-md rounded-full text-white hover:bg-purple-500 transition-all"
+                            title="标注编辑器"
+                          >
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+                              <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+                            </svg>
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onImageClick(url);
+                            }}
+                            className="p-1.5 bg-white/10 backdrop-blur-md rounded-full text-white hover:bg-white/20 transition-all"
+                            title="预览"
+                          >
+                            <Maximize2 size="14" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center gap-2 py-6 bg-amber-500/5 border border-amber-500/20 rounded-xl text-center">
+                  <div className="text-[10px] text-gray-600 font-bold uppercase tracking-widest">连接上游节点以添加参考图</div>
+                  <div className="text-[9px] text-gray-700">最多支持 9 张参考图片</div>
+                </div>
+              )}
+
+              {/* 参考视频显示 */}
+              {node.content.referenceVideoUrl && (
+                <div>
+                  <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-1 block">参考视频</label>
+                  <div className="text-[10px] text-amber-400 truncate">{node.content.referenceVideoUrl}</div>
+                </div>
+              )}
+
+              {/* 生成的视频列表 */}
+              {node.content.videos && node.content.videos.length > 0 && (
+                <div>
+                  <label className="text-[9px] text-gray-500 font-black uppercase tracking-wider mb-2 block">
+                    生成的视频 ({node.content.videos.length}个)
+                  </label>
+                  <div className="space-y-2">
+                    {node.content.videos.map((video: any, idx: number) => (
+                      <div key={idx} className="bg-amber-500/10 border border-amber-500/20 rounded-lg p-3 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <div className="text-[10px] text-amber-400 font-bold">视频 {idx + 1}</div>
+                          <a href={video.url} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 text-[10px] text-amber-400 hover:text-amber-300 transition-colors">
+                            <ExternalLink size={12} />打开
+                          </a>
+                        </div>
+                        <div
+                          className="relative bg-gray-900 rounded-lg overflow-hidden w-full"
+                          style={{ aspectRatio: parseAspectRatio(video.aspectRatio || video.ratio || node.content.aspectRatio || node.content.ratio || '16:9') }}
+                        >
+                          <video src={video.url} controls className="w-full h-full object-contain" preload="metadata" />
+                        </div>
+                        {video.prompt && (
+                          <div className="text-[9px] text-gray-500 truncate">提示词: {video.prompt}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 生成进度 */}
+              {(isProcessing || node.content.status === 'processing') && (
+                <div className="flex flex-col items-center justify-center gap-2 py-5 bg-amber-500/10 border border-amber-500/20 rounded-lg">
+                  <ProgressIndicator
+                    progressInfo={node.progressInfo}
+                    defaultMessage="Seedance 2.0 生成视频中"
+                    color="amber"
+                  />
+                  <span className="text-[10px] text-gray-500">Seedance 2.0 运行中，预计约5分钟...</span>
+                  {node.content.taskId && (
+                    <span className="text-[9px] text-gray-600 font-mono">任务ID: {node.content.taskId}</span>
+                  )}
+                </div>
+              )}
+
+              {/* 失败提示 */}
+              {node.content.status === 'failed' && node.content.errorMessage && (
+                <div className="text-[10px] text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
+                  生成失败：{node.content.errorMessage}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {/* 细节重绘节点（v3.4.0） */}
         {node.type === NodeType.DETAIL_REFINE && (
           <DetailRefineNodeWrapper
             node={node}
             onUpdateContent={onUpdateContent}
             onStatusChange={(status) => {
-              // 更新节点状态
               setIsProcessing(status === 'processing');
             }}
-            onImageClick={onImageClick} // ✨ 传递图片点击放大回调
+            onImageClick={onImageClick}
+          />
+        )}
+
+        {/* 多角度调整节点 */}
+        {node.type === NodeType.MULTI_ANGLE && (
+          <MultiAngleNode
+            nodeId={node.id}
+            inputImage={node.content.inputImage}
+            outputImage={node.content.outputImage}
+            status={node.content.status}
+            progress={node.content.progress}
+            errorMessage={node.content.errorMessage}
+            onImageClick={onImageClick}
+          />
+        )}
+
+        {/* 3D站位控制节点 */}
+        {node.type === NodeType.POSITION_CONTROL && (
+          <PositionControlNode
+            node={node}
+            allNodes={allNodes}
+            connections={connections}
+            onUpdateContent={onUpdateContent}
+            onImageClick={onImageClick}
           />
         )}
       </div>
@@ -3246,7 +4994,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
             </div>
           )}
 
-          {(node.type === NodeType.CHARACTER || node.type === NodeType.SCENE) && (
+          {(node.type === NodeType.CHARACTER || node.type === NodeType.SCENE || node.type === NodeType.ITEM) && (
             <div className="space-y-3">
               <div className="grid grid-cols-2 gap-3">
                 <div className={FORM_STYLES.fieldWrapper}>
@@ -3304,7 +5052,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 <label className={FORM_STYLES.label}>AI模型</label>
                 <select
                   className={FORM_STYLES.select}
-                  value={node.content.model || 'gemini-3-pro-image-preview'}
+                  value={node.content.model || 'gpt-image-2'}
                   onChange={(e) => {
                     onUpdateContent({ model: e.target.value });
                     handleParamsInteraction();
@@ -3317,32 +5065,58 @@ const NodeCard: React.FC<NodeCardProps> = ({
               </div>
 
               <div className={FORM_STYLES.fieldWrapper}>
-                <label className={FORM_STYLES.label}>上传参考图</label>
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  id={`upload-${node.id}`}
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) {
-                      const reader = new FileReader();
-                      reader.onload = (event) => {
-                        const base64 = event.target?.result as string;
-                        onUpdateContent({ image: base64 });
+                <label className={FORM_STYLES.label}>参考图（可选）</label>
+                {node.content.referenceImage ? (
+                  <div
+                    className="relative w-full rounded-lg overflow-hidden border border-gray-700 bg-gray-900"
+                    style={{ aspectRatio: getNodeAspectRatio(node) }}
+                  >
+                    <img
+                      src={node.content.referenceImage}
+                      alt="参考图"
+                      className="w-full h-full object-contain"
+                    />
+                    <button
+                      className="absolute top-1 right-1 bg-black/70 hover:bg-black/90 text-white rounded-full p-0.5 transition-all"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateContent({ referenceImage: null });
                         handleParamsInteraction();
-                      };
-                      reader.readAsDataURL(file);
-                    }
-                  }}
-                />
-                <label
-                  htmlFor={`upload-${node.id}`}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-gray-900 border border-gray-800 rounded-lg text-xs text-gray-400 hover:bg-gray-800 hover:border-gray-600 transition-all cursor-pointer"
-                >
-                  <Upload size={14} />
-                  选择图片文件
-                </label>
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                    <span className="absolute bottom-1 left-1 bg-black/60 text-gray-300 text-[9px] px-1.5 py-0.5 rounded">参考图</span>
+                  </div>
+                ) : (
+                  <>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      id={`ref-upload-${node.id}`}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) {
+                          const reader = new FileReader();
+                          reader.onload = (event) => {
+                            const base64 = event.target?.result as string;
+                            onUpdateContent({ referenceImage: base64 });
+                            handleParamsInteraction();
+                          };
+                          reader.readAsDataURL(file);
+                        }
+                      }}
+                    />
+                    <label
+                      htmlFor={`ref-upload-${node.id}`}
+                      className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-gray-900 border border-dashed border-gray-700 rounded-lg text-xs text-gray-500 hover:bg-gray-800 hover:border-gray-500 hover:text-gray-300 transition-all cursor-pointer"
+                    >
+                      <Upload size={14} />
+                      上传参考图（使用 Seedream 模型生效）
+                    </label>
+                  </>
+                )}
               </div>
 
               <EditPromptButton onClick={handleOpenPromptEditor} />
@@ -3352,122 +5126,28 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
           {/* 其他节点类型的参数配置 */}
           {node.type === NodeType.BLEND && (
-            <div className="space-y-3">
-              <div className={FORM_STYLES.fieldWrapper}>
-                <div className="flex items-center justify-between">
-                  <label className={FORM_STYLES.label}>补充说明</label>
-                  <TemplateButtons
-                    onLoadTemplate={() => setShowLoadTemplate(true)}
-                    onSaveTemplate={() => setShowSaveTemplate(true)}
-                  />
-                </div>
-                <textarea
-                  className={`${FORM_STYLES.textarea} h-20`}
-                  placeholder="描述角色在场景中的位置、姿态、动作..."
-                  value={node.content.userNote || ''}
-                  onChange={(e) => {
-                    onUpdateContent({ userNote: e.target.value });
-                    handleParamsInteraction();
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => e.stopPropagation()}
-                  onWheel={(e) => e.stopPropagation()}
-                />
-              </div>
-
-              <div className={FORM_STYLES.fieldWrapper}>
-                <label className={FORM_STYLES.label}>AI模型</label>
-                <select
-                  className={FORM_STYLES.select}
-                  value={node.content.model || 'gemini-3-pro-image-preview'}
-                  onChange={(e) => {
-                    onUpdateContent({ model: e.target.value });
-                    handleParamsInteraction();
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {IMAGE_MODELS.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
-                </select>
-              </div>
-
-              <div className={FORM_STYLES.fieldWrapper}>
-                <label className={FORM_STYLES.label}>图片比例</label>
-                <select
-                  className={FORM_STYLES.select}
-                  value={node.content.aspectRatio || '16:9'}
-                  onChange={(e) => {
-                    onUpdateContent({ aspectRatio: e.target.value });
-                    handleParamsInteraction();
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <option value="16:9">16:9 横屏</option>
-                  <option value="9:16">9:16 竖屏</option>
-                  <option value="1:1">1:1 正方形</option>
-                  <option value="4:3">4:3 传统</option>
-                </select>
-              </div>
-
-              <GenerateButton label="溶图融合" onClick={handleAction} nodeColor={nodeColor} />
-            </div>
-          )}
-
-          {node.type === NodeType.DIRECTOR && (
-            <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <div className={FORM_STYLES.fieldWrapper}>
-                  <label className={FORM_STYLES.label}>镜头角度</label>
-                  <select
-                    className={FORM_STYLES.select}
-                    value={node.content.cameraAngle || '平视角度'}
-                    onChange={(e) => {
-                      onUpdateContent({ cameraAngle: e.target.value });
-                      handleParamsInteraction();
-                    }}
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {CAMERA_ANGLES.map(a => <option key={a.value} value={a.value}>{a.label}</option>)}
-                  </select>
-                </div>
-                <div className={FORM_STYLES.fieldWrapper}>
-                  <label className={FORM_STYLES.label}>景别</label>
-                  <select
-                    className={FORM_STYLES.select}
-                    value={node.content.shotSize || '中景镜头'}
-                    onChange={(e) => {
-                      onUpdateContent({ shotSize: e.target.value });
-                      handleParamsInteraction();
-                    }}
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {SHOT_SIZES.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
-                  </select>
-                </div>
-              </div>
-
-              <div className={FORM_STYLES.fieldWrapper}>
-                <label className={FORM_STYLES.label}>AI模型</label>
-                <select
-                  className={FORM_STYLES.select}
-                  value={node.content.model || 'gemini-3-pro-image-preview'}
-                  onChange={(e) => {
-                    onUpdateContent({ model: e.target.value });
-                    handleParamsInteraction();
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {IMAGE_MODELS.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
-                </select>
-              </div>
-
-              <EditPromptButton onClick={handleOpenPromptEditor} />
-              <GenerateButton label="生成镜头" onClick={handleAction} nodeColor={nodeColor} />
-            </div>
+            <BlendNodeParams
+              node={node}
+              allNodes={allNodes}
+              isProcessing={isProcessing}
+              onUpdateContent={onUpdateContent}
+              onConsumePoints={onConsumePoints}
+              onRefundPoints={onRefundPoints}
+              onImageClick={onImageClick}
+              onOpenAnnotationEditor={(url, index, source) => {
+                setAnnotationImageUrl(url);
+                setAnnotationImageIndex(index);
+                setAnnotationImageSource(source);
+                setShowAnnotationEditor(true);
+              }}
+              onLoadTemplate={() => setShowLoadTemplate(true)}
+              onSaveTemplate={() => setShowSaveTemplate(true)}
+              GenerateButton={GenerateButton}
+              onParamsInteraction={handleParamsInteraction}
+              onProcessingStart={() => setIsProcessing(true)}
+              onProcessingComplete={() => setIsProcessing(false)}
+              nodeColor={nodeColor}
+            />
           )}
 
           {node.type === NodeType.STORYBOARD && (
@@ -3476,7 +5156,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 <label className={FORM_STYLES.label}>AI模型</label>
                 <select
                   className={FORM_STYLES.select}
-                  value={node.content.model || 'gemini-3-pro-image-preview'}
+                  value={node.content.model || 'gpt-image-2'}
                   onChange={(e) => {
                     onUpdateContent({ model: e.target.value });
                     handleParamsInteraction();
@@ -3503,6 +5183,23 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   <option value="16:9">16:9 横屏</option>
                   <option value="9:16">9:16 竖屏</option>
                   <option value="1:1">1:1 正方形</option>
+                </select>
+              </div>
+
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>风格</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.style || ''}
+                  onChange={e => {
+                    onUpdateContent({ style: e.target.value });
+                    handleParamsInteraction();
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="">请选择风格</option>
+                  {STYLES.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
                 </select>
               </div>
 
@@ -3530,43 +5227,56 @@ const NodeCard: React.FC<NodeCardProps> = ({
           {node.type === NodeType.SUPER_RES && (
             <div className="space-y-3">
               <div className={FORM_STYLES.fieldWrapper}>
-                <label className={FORM_STYLES.label}>画风类型</label>
+                <label className={FORM_STYLES.label}>清晰度档位</label>
                 <select
                   className={FORM_STYLES.select}
-                  value={node.content.artStyle || '电影概念艺术'}
+                  value={node.content.resolution || '2K'}
                   onChange={(e) => {
-                    onUpdateContent({ artStyle: e.target.value });
+                    onUpdateContent({ resolution: e.target.value });
                     handleParamsInteraction();
                   }}
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <option value="电影概念艺术">🎬 电影概念艺术</option>
-                  <option value="真人写实">📷 真人写实</option>
-                  <option value="日漫">🇯🇵 日漫风格</option>
-                  <option value="韩漫">🇰🇷 韩漫风格</option>
-                  <option value="国漫">🇨🇳 国漫风格</option>
-                  <option value="皮克斯">🎨 皮克斯3D</option>
-                  <option value="美漫">🦸 美漫风格</option>
-                  <option value="水彩插画">🖌️ 水彩插画</option>
-                  <option value="油画">🎨 油画风格</option>
+                  <option value="2K">2K 分辨率</option>
+                  <option value="4K">4K 分辨率</option>
+                  <option value="8K">8K 分辨率</option>
                 </select>
               </div>
 
               <div className={FORM_STYLES.fieldWrapper}>
-                <label className={FORM_STYLES.label}>超分倍率</label>
+                <label className={FORM_STYLES.label}>宽高比</label>
                 <select
                   className={FORM_STYLES.select}
-                  value={node.content.scale || 2}
+                  value={node.content.aspectRatio || '16:9'}
                   onChange={(e) => {
-                    onUpdateContent({ scale: parseInt(e.target.value) });
+                    onUpdateContent({ aspectRatio: e.target.value });
                     handleParamsInteraction();
                   }}
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <option value={2}>2x 超分</option>
-                  <option value={4}>4x 超分</option>
+                  <option value="16:9">16:9 横屏</option>
+                  <option value="9:16">9:16 竖屏</option>
+                  <option value="1:1">1:1 正方形</option>
+                  <option value="4:3">4:3 标准</option>
+                </select>
+              </div>
+
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>风格</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.style || ''}
+                  onChange={e => {
+                    onUpdateContent({ style: e.target.value });
+                    handleParamsInteraction();
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="">请选择风格</option>
+                  {STYLES.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
                 </select>
               </div>
 
@@ -3574,7 +5284,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 <label className={FORM_STYLES.label}>补充说明</label>
                 <textarea
                   className={`${FORM_STYLES.textarea} h-20`}
-                  placeholder="描述超分处理的特殊要求，如增强细节、保持色彩等..."
+                  placeholder="描述清晰度提升的特殊要求，如增强细节、保持色彩等..."
                   value={node.content.userNote || ''}
                   onChange={(e) => {
                     onUpdateContent({ userNote: e.target.value });
@@ -3586,7 +5296,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 />
               </div>
 
-              <GenerateButton label="超分处理" onClick={handleAction} nodeColor={nodeColor} />
+              <GenerateButton label="清晰度提升" onClick={handleAction} nodeColor={nodeColor} />
             </div>
           )}
 
@@ -3622,7 +5332,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
               <div className="space-y-2">
                 <label className={FORM_STYLES.label}>下载并压缩图片</label>
                 <div className="text-[9px] text-gray-500 mb-2">
-                  上游图片URL: {allNodes.filter(n => node.inputIds?.includes(n.id)).filter(n => n.content.image || n.content.uploadedUrls).length || 0} 张
+                  上游图片URL: {allNodes.filter(n => node.inputIds?.includes(n.id)).filter(n => getNodeOutputImage(n) || n.content.uploadedUrls).length || 0} 张
                 </div>
                 <textarea
                   className={FORM_STYLES.textarea}
@@ -3654,8 +5364,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
                     upstreamNodes.forEach(n => {
                       if (n.content.uploadedUrls && Array.isArray(n.content.uploadedUrls)) {
                         urls.push(...n.content.uploadedUrls);
-                      } else if (n.content.image && typeof n.content.image === 'string' && n.content.image.startsWith('http')) {
-                        urls.push(n.content.image);
+                      } else {
+                        const effectiveImg = getNodeOutputImage(n);
+                        if (effectiveImg && typeof effectiveImg === 'string' && effectiveImg.startsWith('http')) {
+                          urls.push(effectiveImg);
+                        }
                       }
                     });
 
@@ -3794,7 +5507,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   // 检查上游节点是否有图片
                   const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
                   const hasUpstreamImage = upstreamNodes.some(n =>
-                    n.content.image ||
+                    getNodeOutputImage(n) ||
                     n.content.uploadedUrls?.length > 0 ||
                     n.content.outputImage
                   );
@@ -3807,6 +5520,283 @@ const NodeCard: React.FC<NodeCardProps> = ({
             </div>
           )}
 
+          {/* 多角度调整节点参数面板 - 3D球体可视化控制器 */}
+          {node.type === NodeType.MULTI_ANGLE && (() => {
+            const hAngle = node.content.horizontalAngle ?? 0;
+            const vAngle = node.content.verticalAngle ?? 0;
+            const zoomVal = node.content.zoom ?? 5.0;
+
+            const H_OPTIONS = [
+              { label: 'front view',       value: 0 },
+              { label: 'slight right',     value: 45 },
+              { label: 'right side view',  value: 90 },
+              { label: 'back view',        value: 180 },
+              { label: 'left side view',   value: 270 },
+              { label: 'slight left',      value: 315 },
+            ];
+            const V_OPTIONS = [
+              { label: 'eye-level shot',   value: 0 },
+              { label: 'low-angle shot',   value: -15 },
+              { label: "worm's eye view",  value: -30 },
+              { label: 'high-angle shot',  value: 30 },
+              { label: "bird's eye view",  value: 60 },
+            ];
+            const Z_OPTIONS = [
+              { label: 'extreme long shot', value: 0 },
+              { label: 'long shot',         value: 2 },
+              { label: 'medium long shot',  value: 4 },
+              { label: 'medium shot',       value: 5 },
+              { label: 'medium close-up',   value: 7 },
+              { label: 'close-up',          value: 9 },
+              { label: 'extreme close-up',  value: 10 },
+            ];
+
+            // 最近预设标签（用于<sks>标签）
+            const hLabel = H_OPTIONS.reduce((a, b) => Math.abs(b.value - hAngle) < Math.abs(a.value - hAngle) ? b : a).label;
+            const vLabel = V_OPTIONS.reduce((a, b) => Math.abs(b.value - vAngle) < Math.abs(a.value - vAngle) ? b : a).label;
+            const zLabel = Z_OPTIONS.reduce((a, b) => Math.abs(b.value - zoomVal) < Math.abs(a.value - zoomVal) ? b : a).label;
+            const previewTag = `<sks> ${hLabel} ${vLabel} ${zLabel}`;
+
+            // 3D可视化参数计算
+            // 椭圆轨道参数
+            const cx = 130, cy = 110; // 画布中心
+            const rx = 100, ry = 38;  // 水平大椭圆半径
+
+            // 摄像机在水平椭圆上的位置（hAngle: 0=正前方，顺时针 0-360）
+            const hRad = (hAngle - 90) * Math.PI / 180;
+            const camX = cx + rx * Math.cos(hRad);
+            const camY = cy + ry * Math.sin(hRad);
+
+            // 垂直偏移（vAngle: 正=俯视，负=仰视，范围-30~60）
+            const vOffset = -(vAngle / 60) * 55;
+            const camDisplayY = camY + vOffset;
+
+            // zoom杆长度（映射到20-80px）
+            const zoomLen = 20 + (zoomVal / 10) * 60;
+
+            // 判断摄像机是否在"前方"（y > cy 的半圆）决定层级
+            const camInFront = camY >= cy;
+
+            return (
+              <div className="space-y-2">
+                {/* 预览标签 */}
+                <div className="px-3 py-2 bg-[#1a1a2e] border border-teal-500/30 rounded-lg font-mono text-[11px] text-teal-300 tracking-wide select-all leading-relaxed">
+                  {previewTag}
+                </div>
+
+                {/* 3D 可视化球体控制器 */}
+                <div
+                  className="relative rounded-xl overflow-hidden select-none"
+                  style={{ background: 'radial-gradient(ellipse at 50% 40%, #0d0d1a 0%, #050508 100%)', height: '220px' }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                >
+                  <svg
+                    width="260" height="220"
+                    viewBox="0 0 260 220"
+                    className="w-full h-full"
+                    style={{ display: 'block' }}
+                  >
+                    {/* 网格地面 */}
+                    {[-3,-2,-1,0,1,2,3].map(i => (
+                      <line key={`hg${i}`}
+                        x1={cx + rx * Math.cos(-90 * Math.PI/180) + i * 28}
+                        y1={cy + ry * Math.sin(-90 * Math.PI/180)}
+                        x2={cx + rx * Math.cos(90 * Math.PI/180) + i * 28}
+                        y2={cy + ry * Math.sin(90 * Math.PI/180) + 20}
+                        stroke="#2a1040" strokeWidth="0.8" opacity="0.7"
+                      />
+                    ))}
+                    {[-2,-1,0,1,2].map(i => (
+                      <line key={`vg${i}`}
+                        x1={cx - rx + i * 50} y1={cy - ry + 5}
+                        x2={cx - rx + i * 50 + 30} y2={cy + ry + 20}
+                        stroke="#2a1040" strokeWidth="0.8" opacity="0.7"
+                      />
+                    ))}
+
+                    {/* 大椭圆轨道（水平圆） */}
+                    <ellipse cx={cx} cy={cy} rx={rx} ry={ry}
+                      fill="none" stroke="#e040fb" strokeWidth="2.5" opacity="0.85"
+                    />
+
+                    {/* 后半段覆盖（营造3D感，让前景轨道在上方） */}
+                    <ellipse cx={cx} cy={cy} rx={rx} ry={ry}
+                      fill="none" stroke="#0d0d1a" strokeWidth="3"
+                      strokeDasharray={`${Math.PI * rx} ${Math.PI * rx}`}
+                      strokeDashoffset={Math.PI * rx / 2}
+                      opacity="1"
+                    />
+                    <ellipse cx={cx} cy={cy} rx={rx} ry={ry}
+                      fill="none" stroke="#e040fb" strokeWidth="2.5" opacity="0.85"
+                      strokeDasharray={`${Math.PI * rx} ${Math.PI * rx}`}
+                      strokeDashoffset={-Math.PI * rx / 2}
+                    />
+
+                    {/* 垂直轴圆（小椭圆，竖向） */}
+                    <ellipse cx={cx} cy={cy} rx={18} ry={55}
+                      fill="none" stroke="#e040fb" strokeWidth="1.5" opacity="0.4"
+                    />
+
+                    {/* zoom 横杆（黄色） */}
+                    <line
+                      x1={cx - zoomLen / 2} y1={cy}
+                      x2={cx + zoomLen / 2} y2={cy}
+                      stroke="#f5a623" strokeWidth="3" strokeLinecap="round"
+                    />
+
+                    {/* 中心橙色球（目标主体） */}
+                    <circle cx={cx} cy={cy} r={11} fill="#f5a623" opacity="0.95" />
+                    <circle cx={cx - 3} cy={cy - 3} r={4} fill="#ffe082" opacity="0.6" />
+
+                    {/* 竖轴粉色球（垂直角度指示） */}
+                    <circle cx={cx} cy={cy + vOffset * 0.6} r={8}
+                      fill="#f06292" opacity="0.9"
+                    />
+                    <circle cx={cx - 2} cy={cy + vOffset * 0.6 - 2} r={3}
+                      fill="#f8bbd0" opacity="0.5"
+                    />
+
+                    {/* 摄像机到中心的连线 */}
+                    <line
+                      x1={camX} y1={camDisplayY}
+                      x2={cx} y2={cy}
+                      stroke="#26c6da" strokeWidth="1" opacity="0.4" strokeDasharray="3,3"
+                    />
+
+                    {/* 灰色方块（画面/镜头） */}
+                    {(() => {
+                      const angle = Math.atan2(camDisplayY - cy, camX - cx);
+                      const px = camX + Math.cos(angle) * 18;
+                      const py = camDisplayY + Math.sin(angle) * 12;
+                      return (
+                        <g transform={`rotate(${angle * 180 / Math.PI + 90}, ${px}, ${py})`}>
+                          <rect x={px - 10} y={py - 14} width="20" height="18"
+                            fill="#333355" stroke="#6666aa" strokeWidth="1.5" rx="1" opacity="0.85"
+                          />
+                        </g>
+                      );
+                    })()}
+
+                    {/* 青色摄像机球（主控球） */}
+                    <circle cx={camX} cy={camDisplayY} r={10}
+                      fill="#26c6da" opacity="0.95"
+                    />
+                    <circle cx={camX - 3} cy={camDisplayY - 3} r={3.5}
+                      fill="#b2ebf2" opacity="0.6"
+                    />
+                  </svg>
+
+                  {/* 提示文字 */}
+                  <div className="absolute bottom-1.5 right-2 text-[9px] text-gray-600">
+                    拖动滑块调整角度
+                  </div>
+                </div>
+
+                {/* H / V / Z 滑块 */}
+                <div className="space-y-3 px-1">
+                  {/* 水平角度 */}
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[11px] font-black text-teal-400">水平角度</span>
+                      <span className="text-[13px] font-black text-teal-300">{hAngle}°</span>
+                    </div>
+                    <input
+                      type="range" min="0" max="360" step="1"
+                      value={hAngle}
+                      className="w-full h-1.5 rounded-full appearance-none cursor-pointer"
+                      style={{ accentColor: '#26c6da', background: `linear-gradient(to right, #26c6da ${hAngle / 3.6}%, #1f2937 ${hAngle / 3.6}%)` }}
+                      onChange={(e) => { onUpdateContent({ horizontalAngle: Number(e.target.value) }); handleParamsInteraction(); }}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                    />
+                    <div className="flex justify-between text-[9px] text-gray-600 mt-0.5 font-medium">
+                      <span>正前方 (0)</span><span>侧面 (90/270)</span><span>背面 (180)</span>
+                    </div>
+                  </div>
+
+                  {/* 垂直角度 */}
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[11px] font-black text-teal-400">垂直角度</span>
+                      <span className="text-[13px] font-black text-teal-300">{vAngle}°</span>
+                    </div>
+                    <input
+                      type="range" min="-30" max="60" step="1"
+                      value={vAngle}
+                      className="w-full h-1.5 rounded-full appearance-none cursor-pointer"
+                      style={{ accentColor: '#26c6da', background: `linear-gradient(to right, #26c6da ${(vAngle + 30) / 0.9}%, #1f2937 ${(vAngle + 30) / 0.9}%)` }}
+                      onChange={(e) => { onUpdateContent({ verticalAngle: Number(e.target.value) }); handleParamsInteraction(); }}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                    />
+                    <div className="flex justify-between text-[9px] text-gray-600 mt-0.5 font-medium">
+                      <span>仰视 (-30)</span><span>平视 (0)</span><span>俯视 (60)</span>
+                    </div>
+                  </div>
+
+                  {/* 景别 / 缩放 */}
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[11px] font-black text-yellow-400">景别 / 缩放</span>
+                      <span className="text-[13px] font-black text-yellow-300">{Math.round(zoomVal)}</span>
+                    </div>
+                    <input
+                      type="range" min="0" max="10" step="1"
+                      value={Math.round(zoomVal)}
+                      className="w-full h-1.5 rounded-full appearance-none cursor-pointer"
+                      style={{ accentColor: '#f5a623', background: `linear-gradient(to right, #f5a623 ${Math.round(zoomVal) * 10}%, #1f2937 ${Math.round(zoomVal) * 10}%)` }}
+                      onChange={(e) => { onUpdateContent({ zoom: Number(e.target.value) }); handleParamsInteraction(); }}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                    />
+                    <div className="flex justify-between text-[9px] text-gray-600 mt-0.5 font-medium">
+                      <span>极远景 (0)</span><span>中景 (5)</span><span>极近景 (10)</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 底部数值 + 重置 */}
+                <div className="flex items-center justify-between px-3 py-2 bg-[#0d1117] border border-gray-800 rounded-lg">
+                  <div className="flex items-center gap-5">
+                    <div className="text-center">
+                      <div className="text-[9px] text-gray-500 uppercase tracking-widest font-black">Horizontal</div>
+                      <div className="text-sm font-black text-teal-400">{hAngle}°</div>
+                    </div>
+                    <div className="text-center">
+                      <div className="text-[9px] text-gray-500 uppercase tracking-widest font-black">Vertical</div>
+                      <div className="text-sm font-black text-teal-400">{vAngle}°</div>
+                    </div>
+                    <div className="text-center">
+                      <div className="text-[9px] text-gray-500 uppercase tracking-widest font-black">Zoom</div>
+                      <div className="text-sm font-black text-yellow-400">{Math.round(zoomVal)}</div>
+                    </div>
+                  </div>
+                  <button
+                    className="p-1.5 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded-lg text-gray-400 hover:text-teal-400 transition-all"
+                    title="重置默认值"
+                    onClick={(e) => { e.stopPropagation(); onUpdateContent({ horizontalAngle: 0, verticalAngle: 0, zoom: 5 }); handleParamsInteraction(); }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
+                    <RotateCcw size={12} />
+                  </button>
+                </div>
+
+                <GenerateButton
+                  label="生成多角度"
+                  disabled={isProcessing || (() => {
+                    if (node.content.inputImage) return false;
+                    const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+                    return !upstreamNodes.some(n =>
+                      getNodeOutputImage(n) || n.content.uploadedUrls?.length > 0 || n.content.outputImage
+                    );
+                  })()}
+                  onClick={handleAction}
+                  nodeColor={nodeColor}
+                />
+              </div>
+            );
+          })()}
+
           {node.type === NodeType.VIDEO && (
             <div className="space-y-3">
               <div className={FORM_STYLES.fieldWrapper}>
@@ -3815,7 +5805,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   className={FORM_STYLES.select}
                   value={node.content.mode || VideoGenerationMode.FIRST_FRAME}
                   onChange={(e) => {
-                    onUpdateContent({ mode: e.target.value as VideoGenerationMode });
+                    // 切换模式时重置 frameOrder，避免旧索引残留
+                    onUpdateContent({ mode: e.target.value as VideoGenerationMode, frameOrder: undefined });
                     handleParamsInteraction();
                   }}
                   onMouseDown={(e) => e.stopPropagation()}
@@ -3900,11 +5891,44 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 </div>
               </div>
 
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>风格</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.style || ''}
+                  onChange={e => {
+                    onUpdateContent({ style: e.target.value });
+                    handleParamsInteraction();
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="">请选择风格</option>
+                  {STYLES.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
+                </select>
+              </div>
+
+              {/* 视频时长 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>视频时长（秒）</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.duration || 5}
+                  onChange={(e) => { onUpdateContent({ duration: parseInt(e.target.value) }); handleParamsInteraction(); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value={5}>5 秒</option>
+                  <option value={10}>10 秒</option>
+                </select>
+              </div>
+
               {/* 首尾帧模式：图片顺序调整 */}
               {(node.content.mode || VideoGenerationMode.FIRST_FRAME) === VideoGenerationMode.FIRST_LAST_FRAME && (() => {
-                const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
-                const upstreamNode = upstreamNodes.find(n => n.content.uploadedUrls);
-                const imageUrls = upstreamNode?.content?.uploadedUrls || [];
+                // 使用用户在素材管理中已选中的图片（与生成逻辑保持一致）
+                const materialPanel = materialPanels?.get(node.id);
+                const selectedMaterials = materialPanel?.materials.filter(m => m.selected) || [];
+                const imageUrls = selectedMaterials.map(m => m.url);
                 const frameOrder = node.content.frameOrder || [0, Math.max(0, imageUrls.length - 1)];
 
                 return (
@@ -3917,11 +5941,14 @@ const NodeCard: React.FC<NodeCardProps> = ({
                         {/* 首帧缩略图 */}
                         <div className="flex flex-col gap-1 flex-1">
                           <div className="text-[9px] text-gray-500">首帧</div>
-                          <div className="relative aspect-video bg-gray-900 rounded border border-emerald-500/50 overflow-hidden">
+                          <div
+                            className="relative bg-gray-900 rounded border border-emerald-500/50 overflow-hidden w-full"
+                            style={{ aspectRatio: getNodeAspectRatio(node) }}
+                          >
                             <img
                               src={imageUrls[frameOrder[0]]}
                               alt="首帧"
-                              className="w-full h-full object-cover"
+                              loading="lazy" decoding="async" className="w-full h-full object-contain"
                             />
                             <div className="absolute top-1 left-1 bg-emerald-500 text-white text-[8px] font-bold px-1.5 py-0.5 rounded">
                               #{frameOrder[0] + 1}
@@ -3944,11 +5971,14 @@ const NodeCard: React.FC<NodeCardProps> = ({
                         {/* 尾帧缩略图 */}
                         <div className="flex flex-col gap-1 flex-1">
                           <div className="text-[9px] text-gray-500">尾帧</div>
-                          <div className="relative aspect-video bg-gray-900 rounded border border-emerald-500/50 overflow-hidden">
+                          <div
+                            className="relative bg-gray-900 rounded border border-emerald-500/50 overflow-hidden w-full"
+                            style={{ aspectRatio: getNodeAspectRatio(node) }}
+                          >
                             <img
                               src={imageUrls[frameOrder[1]]}
                               alt="尾帧"
-                              className="w-full h-full object-cover"
+                              loading="lazy" decoding="async" className="w-full h-full object-contain"
                             />
                             <div className="absolute top-1 left-1 bg-emerald-500 text-white text-[8px] font-bold px-1.5 py-0.5 rounded">
                               #{frameOrder[1] + 1}
@@ -3995,12 +6025,6 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       errorMessage = '请选定至少2张图片';
                     }
                     break;
-                  case VideoGenerationMode.FRAME_SEQUENCE:
-                    if (selectedCount < 3) {
-                      hasEnoughImages = false;
-                      errorMessage = '请选定至少3张图片';
-                    }
-                    break;
                   case VideoGenerationMode.TEXT_TO_VIDEO:
                     // 文字生成模式无需图片
                     hasEnoughImages = true;
@@ -4023,6 +6047,326 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   </>
                 );
               })()}
+            </div>
+          )}
+
+          {/* ⚡ 地表最强 SEEDANCE_MULTIMODAL 参数面板 */}
+          {node.type === NodeType.SEEDANCE_MULTIMODAL && (
+            <div className="space-y-3">
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>模型</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.model || 'doubao-seedance-2-0-260128'}
+                  onChange={(e) => { onUpdateContent({ model: e.target.value }); handleParamsInteraction(); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="doubao-seedance-2-0-260128">Seedance 2.0 (旗舰版)</option>
+                  <option value="doubao-seedance-2-0-fast-260128">Seedance 2.0 Fast (快速版)</option>
+                </select>
+                <div className="text-[9px] text-gray-500 mt-1">最强多模态参考生视频，最多9张参考图</div>
+              </div>
+
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>视频时长（秒）</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.duration || 5}
+                  onChange={(e) => { onUpdateContent({ duration: parseInt(e.target.value) }); handleParamsInteraction(); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].map(s => (
+                    <option key={s} value={s}>{s} 秒</option>
+                  ))}
+                </select>
+                <div className="text-[9px] text-gray-500 mt-1">支持 4~15 秒，最长15秒</div>
+              </div>
+
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>画幅比例</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.ratio || '16:9'}
+                  onChange={(e) => { onUpdateContent({ ratio: e.target.value }); handleParamsInteraction(); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="16:9">16:9 横屏</option>
+                  <option value="9:16">9:16 竖屏短剧</option>
+                  <option value="1:1">1:1 正方形</option>
+                  <option value="4:3">4:3</option>
+                  <option value="3:4">3:4</option>
+                  <option value="21:9">21:9 超宽屏</option>
+                  <option value="adaptive">自适应（AI决定）</option>
+                </select>
+              </div>
+
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>生成音频</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.generateAudio !== false ? 'true' : 'false'}
+                  onChange={(e) => { onUpdateContent({ generateAudio: e.target.value === 'true' }); handleParamsInteraction(); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="true">开启（有声视频）</option>
+                  <option value="false">关闭（无声视频）</option>
+                </select>
+              </div>
+
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>风格</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.videoStyle || ''}
+                  onChange={(e) => { onUpdateContent({ videoStyle: e.target.value }); handleParamsInteraction(); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="">请选择风格（可选）</option>
+                  {STYLES.map(s => <option key={s.id} value={s.id}>{s.icon} {s.label}</option>)}
+                </select>
+              </div>
+
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>提示词（可选）</label>
+                <button
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-gray-900 border border-gray-700 rounded-lg hover:border-rose-500/60 hover:bg-gray-800 transition-all group"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSeedanceEditingPrompt(node.content.prompt || '');
+                    setShowSeedancePromptEditor(true);
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                >
+                  <span className="text-xs text-gray-400 group-hover:text-gray-200 truncate flex-1 text-left font-mono">
+                    {node.content.prompt ? node.content.prompt.substring(0, 50) + (node.content.prompt.length > 50 ? '...' : '') : '点击编辑提示词...'}
+                  </span>
+                  <svg className="w-3.5 h-3.5 text-rose-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                  </svg>
+                </button>
+                <div className="text-[9px] text-gray-500 mt-1">
+                  推荐用法：[图1]人物主体，[图2]场景背景，镜头向前推移
+                </div>
+              </div>
+
+              <GenerateButton
+                label="⚡ 地表最强生成"
+                disabled={isProcessing}
+                onClick={handleAction}
+                nodeColor="rose"
+              />
+            </div>
+          )}
+
+          {/* 🎬 自有视频模型 ZIYOU_VIDEO 参数面板 */}
+          {node.type === NodeType.ZIYOU_VIDEO && (
+            <div className="space-y-3">
+              {/* 引擎选择 - 新增：根据分辨率动态显示/隐藏 SD2 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>生成引擎</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.sd2Engine || 'runninghub'}
+                  onChange={(e) => { onUpdateContent({ sd2Engine: e.target.value }); handleParamsInteraction(); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="runninghub">RunningHub（高质量，Seedance 2.0 真人模型）</option>
+                  {node.content.resolution !== '480p' && (
+                    <option value="sd2">SD2（低成本，文生视频/图生视频）</option>
+                  )}
+                </select>
+                <div className="text-[9px] text-gray-500 mt-1">
+                  {node.content.resolution === '480p'
+                    ? '480p 分辨率仅支持 RunningHub 引擎'
+                    : node.content.sd2Engine === 'runninghub'
+                      ? '使用 RunningHub ComfyUI 工作流，支持真人模型、参考视频/音频，画质更高'
+                      : '使用 SD2 引擎，价格更低，支持文生视频和图生视频'}
+                </div>
+              </div>
+
+              {/* SD2 模型选择 - 仅在选择 SD2 引擎时显示 */}
+              {node.content.sd2Engine === 'sd2' && (
+                <div className={FORM_STYLES.fieldWrapper}>
+                  <label className={FORM_STYLES.label}>SD2 模型</label>
+                  <select
+                    className={FORM_STYLES.select}
+                    value={node.content.sd2Model || 'sd2-720p-fast'}
+                    onChange={(e) => { onUpdateContent({ sd2Model: e.target.value }); handleParamsInteraction(); }}
+                  >
+                    {(node.content.resolution === '1080p') ? (
+                      <>
+                        <option value="sd2-1080p-fast">SD2 1080p 快速（150点/秒，速度优先）</option>
+                        <option value="sd2-1080p">SD2 1080p 高质量（200点/秒，画质优先）</option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="sd2-720p-fast">SD2 快速（90点/秒，速度优先）</option>
+                        <option value="sd2-720p">SD2 高质量（100点/秒，画质优先）</option>
+                      </>
+                    )}
+                  </select>
+                </div>
+              )}
+
+              {/* 提示词 - 弹窗编辑 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>提示词</label>
+                <button
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-gray-900 border border-gray-700 rounded-lg hover:border-amber-500/60 hover:bg-gray-800 transition-all group"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setZiyouEditingPrompt(node.content.prompt || '');
+                    setShowZiyouPromptEditor(true);
+                  }}
+                >
+                  <span className="text-xs text-gray-400 group-hover:text-gray-200 truncate flex-1 text-left font-mono">
+                    {node.content.prompt ? node.content.prompt.substring(0, 50) + '...' : '点击编辑提示词...'}
+                  </span>
+                  <svg className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                  </svg>
+                </button>
+                <div className="text-[9px] text-gray-500 mt-1">
+                  推荐用法：梦梦@图片2 手臂伸直；{'{'}梦梦{'}'}说："台词内容"
+                </div>
+              </div>
+
+              {/* 参考视频URL */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>参考视频URL（可选）</label>
+                <input
+                  className={FORM_STYLES.input}
+                  type="text"
+                  value={node.content.referenceVideoUrl || ''}
+                  placeholder="输入参考视频的URL地址"
+                  onChange={(e) => { onUpdateContent({ referenceVideoUrl: e.target.value }); handleParamsInteraction(); }}
+                />
+                <div className="text-[9px] text-gray-500 mt-1">用于控制运镜节奏，不填则由AI自主生成</div>
+              </div>
+
+              {/* 分辨率 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>分辨率</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.resolution || '480p'}
+                  onChange={(e) => {
+                    const newRes = e.target.value;
+                    const updates: any = { resolution: newRes };
+                    // 联动 SD2 模型：切换分辨率时自动匹配对应模型
+                    if (node.content.sd2Engine === 'sd2') {
+                      const currentModel = node.content.sd2Model || 'sd2-720p-fast';
+                      const isFast = currentModel.includes('fast');
+                      if (newRes === '1080p') {
+                        updates.sd2Model = isFast ? 'sd2-1080p-fast' : 'sd2-1080p';
+                      } else {
+                        updates.sd2Model = isFast ? 'sd2-720p-fast' : 'sd2-720p';
+                      }
+                    }
+                    onUpdateContent(updates);
+                    handleParamsInteraction();
+                  }}
+                >
+                  <option value="480p">480p</option>
+                  <option value="720p">720p</option>
+                  <option value="1080p">1080p</option>
+                </select>
+              </div>
+
+              {/* 视频时长 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>视频时长（秒）</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.duration || '5'}
+                  onChange={(e) => { onUpdateContent({ duration: e.target.value }); handleParamsInteraction(); }}
+                >
+                  {['4','5','6','7','8','9','10','11','12','13','14','15'].map(s => (
+                    <option key={s} value={s}>{s} 秒</option>
+                  ))}
+                </select>
+              </div>
+
+              {/* 画幅比例 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>画幅比例</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.ratio || '16:9'}
+                  onChange={(e) => { onUpdateContent({ ratio: e.target.value }); handleParamsInteraction(); }}
+                >
+                  <option value="16:9">16:9 横屏</option>
+                  <option value="9:16">9:16 竖屏短剧</option>
+                  <option value="4:3">4:3 标准</option>
+                </select>
+              </div>
+
+              {/* 风格 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>风格</label>
+                <select
+                  className={FORM_STYLES.select}
+                  value={node.content.videoStyle || ''}
+                  onChange={(e) => { onUpdateContent({ videoStyle: e.target.value }); handleParamsInteraction(); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <option value="">请选择风格（可选）</option>
+                  {STYLES.map(s => <option key={s.id} value={s.id}>{s.icon} {s.label}</option>)}
+                </select>
+              </div>
+
+              {/* 音频生成开关 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={node.content.generateAudio !== false}
+                    onChange={(e) => { onUpdateContent({ generateAudio: e.target.checked }); handleParamsInteraction(); }}
+                    className="w-4 h-4 rounded accent-amber-500"
+                  />
+                  <span className={FORM_STYLES.label}>生成音频</span>
+                </label>
+              </div>
+
+              {/* 跳过错误开关 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={node.content.skip_error === true}
+                    onChange={(e) => { onUpdateContent({ skip_error: e.target.checked }); handleParamsInteraction(); }}
+                    className="w-4 h-4 rounded accent-amber-500"
+                  />
+                  <span className={FORM_STYLES.label}>跳过错误</span>
+                </label>
+              </div>
+
+              {/* 种子值 */}
+              <div className={FORM_STYLES.fieldWrapper}>
+                <label className={FORM_STYLES.label}>种子值（0=随机）</label>
+                <input
+                  className={FORM_STYLES.input}
+                  type="number"
+                  value={node.content.seed ?? 0}
+                  placeholder="0"
+                  onChange={(e) => { onUpdateContent({ seed: parseInt(e.target.value) || 0 }); handleParamsInteraction(); }}
+                />
+              </div>
+
+              {/* 生成按钮 */}
+              <GenerateButton
+                label="⚡ Seedance 2.0 真人生成"
+                disabled={isProcessing || node.content.status === 'processing'}
+                onClick={handleAction}
+                nodeColor="amber"
+              />
             </div>
           )}
         </div>
@@ -4130,6 +6474,15 @@ const NodeCard: React.FC<NodeCardProps> = ({
         <div
           className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-sm"
           onClick={() => setShowPromptEditor(false)}
+          onKeyDown={(e) => {
+            // 仅阻止会影响画布的全局快捷键（保存、全选），允许复制/剪切/粘贴/撤销/重做等文本编辑操作
+            if (e.ctrlKey || e.metaKey) {
+              if (['s'].includes(e.key.toLowerCase())) {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }
+          }}
         >
           <div
             className="w-[700px] bg-[#1a1a1a] border border-gray-700 rounded-2xl shadow-2xl p-6 flex flex-col max-h-[80vh]"
@@ -4231,6 +6584,409 @@ const NodeCard: React.FC<NodeCardProps> = ({
           </div>
         </div>,
         document.body
+      )}
+
+      {/* 地表最强节点提示词编辑窗口 - 玫瑰色主题 */}
+      {showSeedancePromptEditor && createPortal(
+        <div
+          className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-sm"
+          onClick={() => setShowSeedancePromptEditor(false)}
+          onContextMenu={(e) => e.preventDefault()}
+          onKeyDown={(e) => {
+            if (e.ctrlKey || e.metaKey) {
+              if (['z', 'y', 's', 'a', 'c', 'x', 'v'].includes(e.key.toLowerCase())) {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }
+          }}
+        >
+          <div
+            className="w-[700px] bg-[#1a1a1a] border border-rose-500/40 rounded-2xl shadow-2xl p-6 flex flex-col max-h-[80vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-3">
+                <div className="w-2.5 h-2.5 bg-rose-500 rounded-full animate-pulse"></div>
+                <h3 className="text-lg font-black text-white uppercase tracking-wider">编辑提示词</h3>
+                <span className="text-xs text-rose-400 font-bold">地表最强</span>
+              </div>
+              <button
+                onClick={() => setShowSeedancePromptEditor(false)}
+                className="p-2 hover:bg-gray-800 rounded-lg text-gray-400 hover:text-white transition-all"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div ref={seedancePromptEditorScrollRef} className="flex-1 overflow-y-auto mb-4">
+              {/* 引用素材面板 - 常驻显示 */}
+              {(() => {
+                const pickerUpstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+                const pickerImages: Array<{ url: string; label: string }> = [];
+                pickerUpstreamNodes.forEach((n, idx) => {
+                  const incomingConns = connections.filter(c => c.targetId === node.id && c.sourceId === n.id);
+                  if (n.content.uploadedUrls && Array.isArray(n.content.uploadedUrls)) {
+                    const urls = n.content.uploadedUrls;
+                    if (incomingConns.length > 0) {
+                      incomingConns.forEach(conn => {
+                        const imgIdx = Math.min(conn.imageIndex ?? 0, urls.length - 1);
+                        pickerImages.push({ url: urls[imgIdx], label: `图${pickerImages.length + 1}` });
+                      });
+                    } else {
+                      pickerImages.push({ url: urls[0], label: `图${pickerImages.length + 1}` });
+                    }
+                  } else if (n.content.outputImage) {
+                    pickerImages.push({ url: n.content.outputImage, label: `图${pickerImages.length + 1}` });
+                  } else if (getNodeOutputImage(n)) {
+                    pickerImages.push({ url: getNodeOutputImage(n)!, label: `图${pickerImages.length + 1}` });
+                  }
+                });
+                const refCount = (seedanceEditingPrompt.match(/\[图\d+\]/g) || []).length;
+                const remainingQuotes = 20 - refCount;
+                return (
+                  <div className="mb-3 bg-gray-800 border border-rose-500/40 rounded-xl p-3">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-[11px] font-bold text-rose-400">选择引用素材</span>
+                      <span className="text-[10px] text-gray-500">已引用 {refCount}/20 次，还可引用 {remainingQuotes} 次</span>
+                    </div>
+                    {pickerImages.length === 0 ? (
+                      <div className="text-[11px] text-gray-500 text-center py-3">暂无上游图片，请先连接上传下载节点</div>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {pickerImages.slice(0, 9).map((img, imgIdx) => (
+                          <div
+                            key={imgIdx}
+                            className={`relative cursor-pointer rounded-lg overflow-hidden border-2 border-gray-600 hover:border-rose-500 transition-all group ${remainingQuotes <= 0 ? 'opacity-40 cursor-not-allowed' : ''}`}
+                            style={{ width: 64, height: 64 }}
+                            onClick={() => {
+                              if (remainingQuotes <= 0) return;
+                              const tag = `[${img.label}]`;
+                              const before = seedanceEditingPrompt.slice(0, cursorPosition);
+                              const after = seedanceEditingPrompt.slice(cursorPosition);
+                              const newPrompt = before + tag + after;
+                              const newCursorPos = cursorPosition + tag.length;
+                              const containerScrollTop = seedancePromptEditorScrollRef.current?.scrollTop ?? 0;
+                              const textareaScrollTop = seedanceTextareaRef.current?.scrollTop ?? 0;
+                              setSeedanceEditingPrompt(newPrompt);
+                              setCursorPosition(newCursorPos);
+                              requestAnimationFrame(() => {
+                                requestAnimationFrame(() => {
+                                  if (seedanceTextareaRef.current) {
+                                    seedanceTextareaRef.current.focus();
+                                    seedanceTextareaRef.current.selectionStart = newCursorPos;
+                                    seedanceTextareaRef.current.selectionEnd = newCursorPos;
+                                    seedanceTextareaRef.current.scrollTop = textareaScrollTop;
+                                  }
+                                  if (seedancePromptEditorScrollRef.current) {
+                                    seedancePromptEditorScrollRef.current.scrollTop = containerScrollTop;
+                                  }
+                                });
+                              });
+                            }}
+                          >
+                            <img src={img.url} alt={img.label} className="w-full h-full object-cover" />
+                            <div className="absolute bottom-0 left-0 right-0 bg-black/70 text-[9px] text-white font-bold text-center py-0.5">
+                              {img.label}
+                            </div>
+                            <div className="absolute inset-0 bg-rose-500/20 opacity-0 group-hover:opacity-100 transition-opacity" />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              <div className="relative">
+                <textarea
+                  ref={seedanceTextareaRef}
+                  className="w-full h-[300px] bg-gray-900 border border-rose-500/30 rounded-lg px-4 py-3 text-sm text-white leading-relaxed focus:outline-none focus:ring-2 focus:ring-rose-500 resize-none font-mono"
+                  placeholder="描述视频内容，点击上方素材图片可插入引用标签（最多20次）"
+                  value={seedanceEditingPrompt}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const pos = e.target.selectionStart ?? 0;
+                    setSeedanceEditingPrompt(val);
+                    setCursorPosition(pos);
+                  }}
+                  onKeyUp={(e) => {
+                    const el = e.currentTarget;
+                    setCursorPosition(el.selectionStart ?? 0);
+                  }}
+                  onClick={(e) => {
+                    const el = e.currentTarget;
+                    setCursorPosition(el.selectionStart ?? 0);
+                    e.stopPropagation();
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  autoFocus
+                />
+              </div>
+              <div className="mt-2 flex items-center justify-between text-xs text-gray-500">
+                <span>字符数: {seedanceEditingPrompt.length}</span>
+                <span>已引用 {(seedanceEditingPrompt.match(/\[图\d+\]/g) || []).length}/20 张素材</span>
+              </div>
+            </div>
+
+            <div className="flex gap-3">
+              <button
+                onClick={() => {
+                  onUpdateContent({ prompt: seedanceEditingPrompt });
+                  setShowSeedancePromptEditor(false);
+                }}
+                className="flex-1 bg-rose-600 hover:bg-rose-500 text-white text-sm font-bold py-3 rounded-xl uppercase tracking-wider transition-all shadow-lg"
+              >
+                保存
+              </button>
+              <button
+                onClick={() => setShowSeedancePromptEditor(false)}
+                className="flex-1 bg-gray-800 hover:bg-gray-700 text-gray-400 text-sm font-bold py-3 rounded-xl uppercase tracking-wider transition-all"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Seedance 2.0 真人模型提示词编辑弹窗 */}
+      {showZiyouPromptEditor && createPortal(
+        <div
+          className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-sm"
+          onClick={() => setShowZiyouPromptEditor(false)}
+          onContextMenu={(e) => e.preventDefault()}
+          onKeyDown={(e) => {
+            if (e.ctrlKey || e.metaKey) {
+              if (['z', 'y', 's', 'a', 'c', 'x', 'v'].includes(e.key.toLowerCase())) {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }
+          }}
+        >
+          <div
+            className="w-[700px] bg-[#1a1a1a] border border-amber-500/40 rounded-2xl shadow-2xl p-6 flex flex-col max-h-[80vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-3">
+                <div className="w-2.5 h-2.5 bg-amber-500 rounded-full animate-pulse"></div>
+                <h3 className="text-lg font-black text-white uppercase tracking-wider">编辑提示词</h3>
+                <span className="text-xs text-amber-400 font-bold">真人模型</span>
+              </div>
+              <button
+                onClick={() => setShowZiyouPromptEditor(false)}
+                className="p-2 hover:bg-gray-800 rounded-lg text-gray-400 hover:text-white transition-all"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div ref={ziyouPromptEditorScrollRef} className="flex-1 overflow-y-auto mb-4">
+              {/* 引用素材面板 - 常驻显示 */}
+              {(() => {
+                const pickerUpstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+                const pickerImages: Array<{ url: string; label: string }> = [];
+                pickerUpstreamNodes.forEach((n) => {
+                  const incomingConns = connections.filter(c => c.targetId === node.id && c.sourceId === n.id);
+                  if (n.content.uploadedUrls && Array.isArray(n.content.uploadedUrls)) {
+                    const urls = n.content.uploadedUrls;
+                    if (incomingConns.length > 0) {
+                      incomingConns.forEach(conn => {
+                        const imgIdx = Math.min(conn.imageIndex ?? 0, urls.length - 1);
+                        pickerImages.push({ url: urls[imgIdx], label: '图' + (pickerImages.length + 1) });
+                      });
+                    } else {
+                      pickerImages.push({ url: urls[0], label: '图' + (pickerImages.length + 1) });
+                    }
+                  } else if (n.content.outputImage) {
+                    pickerImages.push({ url: n.content.outputImage, label: '图' + (pickerImages.length + 1) });
+                  } else if (getNodeOutputImage(n)) {
+                    pickerImages.push({ url: getNodeOutputImage(n)!, label: '图' + (pickerImages.length + 1) });
+                  }
+                });
+                const refCount = (ziyouEditingPrompt.match(/\[图\d+\]/g) || []).length;
+                const remainingQuotes = 20 - refCount;
+                return (
+                  <div className="mb-3 bg-gray-800 border border-amber-500/40 rounded-xl p-3">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-[11px] font-bold text-amber-400">选择引用素材</span>
+                      <span className="text-[10px] text-gray-500">已引用 {refCount}/20 次，还可引用 {remainingQuotes} 次</span>
+                    </div>
+                    {pickerImages.length === 0 ? (
+                      <div className="text-[11px] text-gray-500 text-center py-3">暂无上游图片，请先连接上传下载节点</div>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {pickerImages.slice(0, 9).map((img, imgIdx) => (
+                          <div
+                            key={imgIdx}
+                            className={`relative cursor-pointer rounded-lg overflow-hidden border-2 border-gray-600 hover:border-amber-500 transition-all group ${remainingQuotes <= 0 ? 'opacity-40 cursor-not-allowed' : ''}`}
+                            style={{ width: 64, height: 64 }}
+                            onClick={() => {
+                              if (remainingQuotes <= 0) return;
+                              const tag = '[' + img.label + ']';
+                              const before = ziyouEditingPrompt.slice(0, ziyouCursorPosition);
+                              const after = ziyouEditingPrompt.slice(ziyouCursorPosition);
+                              const newPrompt = before + tag + after;
+                              const newCursorPos = ziyouCursorPosition + tag.length;
+                              const containerScrollTop = ziyouPromptEditorScrollRef.current?.scrollTop ?? 0;
+                              const textareaScrollTop = ziyouTextareaRef.current?.scrollTop ?? 0;
+                              setZiyouEditingPrompt(newPrompt);
+                              setZiyouCursorPosition(newCursorPos);
+                              requestAnimationFrame(() => {
+                                requestAnimationFrame(() => {
+                                  if (ziyouTextareaRef.current) {
+                                    ziyouTextareaRef.current.focus();
+                                    ziyouTextareaRef.current.selectionStart = newCursorPos;
+                                    ziyouTextareaRef.current.selectionEnd = newCursorPos;
+                                    ziyouTextareaRef.current.scrollTop = textareaScrollTop;
+                                  }
+                                  if (ziyouPromptEditorScrollRef.current) {
+                                    ziyouPromptEditorScrollRef.current.scrollTop = containerScrollTop;
+                                  }
+                                });
+                              });
+                            }}
+                          >
+                            <img src={img.url} alt={img.label} className="w-full h-full object-cover" />
+                            <div className="absolute bottom-0 left-0 right-0 bg-black/70 text-[9px] text-white font-bold text-center py-0.5">
+                              {img.label}
+                            </div>
+                            <div className="absolute inset-0 bg-amber-500/20 opacity-0 group-hover:opacity-100 transition-opacity" />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              <div className="relative">
+                <textarea
+                  ref={ziyouTextareaRef}
+                  className="w-full h-[300px] bg-gray-900 border border-amber-500/30 rounded-lg px-4 py-3 text-sm text-white leading-relaxed focus:outline-none focus:ring-2 focus:ring-amber-500 resize-none font-mono"
+                  placeholder="描述视频内容，点击上方素材图片可插入引用标签（最多20次）"
+                  value={ziyouEditingPrompt}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const pos = e.target.selectionStart ?? 0;
+                    setZiyouEditingPrompt(val);
+                    setZiyouCursorPosition(pos);
+                  }}
+                  onKeyUp={(e) => { setZiyouCursorPosition(e.currentTarget.selectionStart ?? 0); }}
+                  onClick={(e) => { setZiyouCursorPosition(e.currentTarget.selectionStart ?? 0); e.stopPropagation(); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  autoFocus
+                />
+              </div>
+              <div className="mt-2 flex items-center justify-between text-xs text-gray-500">
+                <span>字符数: {ziyouEditingPrompt.length}</span>
+                <span>已引用 {(ziyouEditingPrompt.match(/\[图\d+\]/g) || []).length}/20 张素材</span>
+              </div>
+            </div>
+
+            <div className="flex gap-3">
+              <button
+                onClick={() => {
+                  onUpdateContent({ prompt: ziyouEditingPrompt });
+                  setShowZiyouPromptEditor(false);
+                }}
+                className="flex-1 bg-amber-600 hover:bg-amber-500 text-white text-sm font-bold py-3 rounded-xl uppercase tracking-wider transition-all shadow-lg"
+              >
+                保存
+              </button>
+              <button
+                onClick={() => setShowZiyouPromptEditor(false)}
+                className="flex-1 bg-gray-800 hover:bg-gray-700 text-gray-400 text-sm font-bold py-3 rounded-xl uppercase tracking-wider transition-all"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* 标注编辑器 */}
+      {showAnnotationEditor && (
+        <ImageAnnotationEditor
+          imageUrl={annotationImageUrl}
+          onSave={(annotatedImageUrl, boxes, paths) => {
+            console.log('🎨 标注保存:', { boxes, paths, annotatedImageUrl, annotationImageIndex, annotationImageSource });
+
+            const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+            let displayRefImages: string[] = [];
+
+            if (annotationImageSource === 'blend') {
+              // 溶图节点：使用与UI展示完全一致的图片收集逻辑
+              const characterNodes = upstreamNodes.filter(n => n.type === NodeType.CHARACTER && getNodeOutputImage(n));
+              const sceneNodes = upstreamNodes.filter(n => n.type === NodeType.SCENE && getNodeOutputImage(n));
+              const uploadNodes = upstreamNodes.filter(n =>
+                n.type === NodeType.UPLOAD && (n.content.uploadedUrls?.length > 0 || n.content.image)
+              );
+              displayRefImages = [
+                ...characterNodes.map(n => getNodeOutputImage(n)!),
+                ...sceneNodes.map(n => getNodeOutputImage(n)!),
+                ...uploadNodes.flatMap(n => n.content.uploadedUrls || [n.content.image].filter(Boolean))
+              ];
+              displayRefImages = displayRefImages.slice(0, 9);
+            } else if (node.content.referenceImages && node.content.referenceImages.length > 0) {
+              // seedance/ziyou：如果 referenceImages 已存在，直接用它
+              displayRefImages = [...node.content.referenceImages];
+            } else {
+              // 否则从上游节点 + connections 重建（与显示逻辑一致）
+              upstreamNodes.forEach(n => {
+                const incomingConnections = connections.filter(c => c.targetId === node.id && c.sourceId === n.id);
+
+                if (n.content.uploadedUrls && Array.isArray(n.content.uploadedUrls)) {
+                  const urls = n.content.uploadedUrls;
+                  if (incomingConnections.length > 0) {
+                    incomingConnections.forEach(conn => {
+                      const index = Math.min(conn.imageIndex ?? 0, urls.length - 1);
+                      displayRefImages.push(urls[index]);
+                    });
+                  } else {
+                    displayRefImages.push(urls[0]);
+                  }
+                } else if (n.content.outputImage) {
+                  displayRefImages.push(n.content.outputImage);
+                } else if (getNodeOutputImage(n)) {
+                  displayRefImages.push(getNodeOutputImage(n)!);
+                }
+              });
+              displayRefImages = displayRefImages.slice(0, 9);
+            }
+
+            console.log('🎨 当前展示的图片数组:', displayRefImages.length, '张');
+            console.log('🎨 要替换的索引:', annotationImageIndex);
+
+            // 替换对应索引位置的图片（原图直接替换，不保留）
+            if (annotationImageIndex !== null && annotationImageIndex < displayRefImages.length) {
+              displayRefImages[annotationImageIndex] = annotatedImageUrl;
+              console.log('🎨 替换完成:', annotationImageIndex);
+            } else {
+              console.warn('🎨 图片索引无效:', annotationImageIndex, displayRefImages.length);
+            }
+
+            // 保存完整数组到 referenceImages，同时保存标注数据
+            onUpdateContent({ referenceImages: displayRefImages, annotationBoxes: boxes, annotationPaths: paths });
+
+            setShowAnnotationEditor(false);
+            setAnnotationImageUrl('');
+            setAnnotationImageIndex(null);
+            setAnnotationImageSource(null);
+          }}
+          onClose={() => {
+            setShowAnnotationEditor(false);
+            setAnnotationImageUrl('');
+            setAnnotationImageIndex(null);
+            setAnnotationImageSource(null);
+          }}
+        />
       )}
     </>
   );

@@ -17,4 +17,7 @@ router.get('/records', PointsController.getRecords);
 // 消耗点数
 router.post('/consume', PointsController.consume);
 
+// 退回点数（生成失败补偿）
+router.post('/refund', PointsController.refund);
+
 export default router;

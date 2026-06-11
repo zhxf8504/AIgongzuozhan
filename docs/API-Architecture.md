@@ -71,7 +71,7 @@ interface AIEngineInterface {
 #### Volcano Engine
 - **文件**: `services/engines/volcanoEngine.ts`
 - **支持模型**:
-  - 图片: `doubao-seedream-4-5-251128`
+  - 图片: `doubao-seedream-5-0-260128` (炫彩溶图模型 5.0-lite)
   - 视频: `doubao-seedance-1-0-pro-fast-251015`
 - **特点**: 字节跳动，中文支持好
 
@@ -111,7 +111,7 @@ interface AIEngineInterface {
 |---------|------|------|-----------|
 | gemini-3-pro-image-preview | KegeAI | image | gemini-3-pro-image-preview |
 | gpt-4o-image-vip | KegeAI | image | gpt-4o-image-vip |
-| doubao-seedream-4-5-251128 | Volcano | image | doubao-seedream-4-5-251128 |
+| doubao-seedream-5-0-260128 | Volcano | image | doubao-seedream-5-0-260128 |
 | veo-3.1-fast-generate-preview | KegeAI | video | veo-3.1-fast-generate-preview |
 | veo3.1-components | KegeAI | video | veo3.1-components |
 | doubao-seedance-1-0-pro-fast-251015 | Volcano | video | doubao-seedance-1-0-pro-fast-251015 |

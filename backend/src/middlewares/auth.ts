@@ -6,6 +6,7 @@ export interface AuthRequest extends Request {
     userId: number;
     email: string;
     role: string;
+    agentId?: string;
   };
 }
 
@@ -27,6 +28,27 @@ export const authenticateToken = (req: AuthRequest, res: Response, next: NextFun
   } catch (error) {
     return res.status(403).json({ error: 'Invalid or expired token' });
   }
+};
+
+/**
+ * 可选JWT认证：有token则解析，无token直接放行
+ */
+export const authenticateTokenOptional = (req: AuthRequest, _res: Response, next: NextFunction) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+
+  if (!token) {
+    return next();
+  }
+
+  try {
+    const payload = JwtUtil.verify(token);
+    req.user = payload;
+  } catch (error) {
+    // ignore invalid token for optional auth
+  }
+
+  next();
 };
 
 /**

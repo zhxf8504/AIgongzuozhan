@@ -19,7 +19,25 @@ const upload = multer({
   },
 });
 
+const uploadVideo = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 50 * 1024 * 1024, // 50MB
+  },
+  fileFilter: (req, file, cb) => {
+    const allowedMimes = ['video/mp4', 'video/webm', 'video/quicktime', 'video/x-msvideo', 'video/x-matroska', 'video/avi'];
+    const allowedExts = ['mp4', 'webm', 'mov', 'avi', 'mkv', 'm4v'];
+    const ext = file.originalname.split('.').pop()?.toLowerCase();
+    if (allowedMimes.includes(file.mimetype) || (ext && allowedExts.includes(ext))) {
+      cb(null, true);
+    } else {
+      cb(new Error('Invalid video type. Only MP4, WEBM, MOV, AVI, MKV are allowed.'));
+    }
+  },
+});
+
 export const uploadMiddleware = upload.single('file');
+export const uploadVideoMiddleware = uploadVideo.single('file');
 
 export class UploadController {
   /**
@@ -135,6 +153,39 @@ export class UploadController {
       });
     } catch (error: any) {
       console.error('Batch upload error:', error);
+      return res.status(500).json({ error: error.message || 'Internal server error' });
+    }
+  }
+
+  /**
+   * 上传视频文件（multipart/form-data）
+   * POST /api/upload/video
+   */
+  static async uploadVideo(req: AuthRequest, res: Response) {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: 'Authentication required' });
+      }
+
+      if (!req.file) {
+        return res.status(400).json({ error: 'No file uploaded' });
+      }
+
+      const timestamp = Date.now();
+      const random = Math.random().toString(36).substring(2, 9);
+      const ext = req.file.originalname.split('.').pop() || 'mp4';
+      const filename = `videos/${req.user.userId}/${timestamp}_${random}.${ext}`;
+
+      const url = await ossClient.uploadBuffer(filename, req.file.buffer);
+
+      return res.status(200).json({
+        message: 'Video uploaded successfully',
+        url,
+        filename,
+        size: req.file.size,
+      });
+    } catch (error: any) {
+      console.error('Upload video error:', error);
       return res.status(500).json({ error: error.message || 'Internal server error' });
     }
   }

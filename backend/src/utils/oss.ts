@@ -2,7 +2,7 @@ import axios from 'axios';
 import { config } from '../config';
 
 /**
- * 上传服务客户端（调用现有上传服务器，不使用阿里云OSS）
+ * 上传服务客户端（调用现有上传服务器，不使用腾讯云COS直传）
  */
 export class UploadClient {
   private baseUrl: string;

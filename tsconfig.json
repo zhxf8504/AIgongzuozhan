@@ -2,7 +2,6 @@
   "compilerOptions": {
     "target": "ES2022",
     "experimentalDecorators": true,
-    "useDefineForClassFields": false,
     "module": "ESNext",
     "lib": [
       "ES2022",
@@ -11,7 +10,8 @@
     ],
     "skipLibCheck": true,
     "types": [
-      "node"
+      "node",
+      "vite/client"
     ],
     "moduleResolution": "bundler",
     "isolatedModules": true,
@@ -25,5 +25,19 @@
     },
     "allowImportingTsExtensions": true,
     "noEmit": true
-  }
+  },
+  "exclude": [
+    "node_modules",
+    "dist",
+    "backend",
+    "backend-v3.7.3-update",
+    "backend/scripts",
+    "backend/src/server.render-patch.ts",
+    "backup_20260504_blend",
+    "backup_20260507_gptimage2",
+    "services/cloudRender/RenderTaskPoller.ts",
+    "services/cloudRender/RenderTaskService.ts",
+    "services/cosService.ts",
+    "tests"
+  ]
 }

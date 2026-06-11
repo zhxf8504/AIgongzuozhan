@@ -5,6 +5,8 @@ export interface User {
   password_hash: string;
   role: 'user' | 'admin';
   status: 'reviewing' | 'active' | 'disabled';
+  premium_features?: Record<string, any>;
+  agent_id?: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -20,7 +22,7 @@ export interface UserPoints {
 export interface PointsRecord {
   id: number;
   user_id: number;
-  type: 'recharge' | 'consume' | 'bonus' | 'adjust';
+  type: 'recharge' | 'consume' | 'bonus' | 'adjust' | 'refund';
   amount: number;
   balance_after: number;
   description?: string;

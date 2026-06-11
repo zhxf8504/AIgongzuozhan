@@ -8,7 +8,7 @@ import authRoutes from './routes/auth.mock';
 import pointsRoutes from './routes/points.mock';
 import adminRoutes from './routes/admin.mock';
 import uploadRoutes from './routes/upload.mock';
-import rechargeRoutes from './routes/recharge.mock';
+import rechargeRoutes from './routes/recharge';
 import userRoutes from './routes/user.mock';
 
 // Initialize Express app
@@ -99,7 +99,7 @@ app.listen(PORT, () => {
   console.log('');
   console.log('╔════════════════════════════════════════════════════════╗');
   console.log('║                                                        ║');
-  console.log('║   ✨ 炫彩智星AI短剧工作站 - Backend Server           ║');
+  console.log('║   ✨ 微影物语AI短剧工作站 - Backend Server           ║');
   console.log('║      [MOCK MODE - No Database Required]               ║');
   console.log('║                                                        ║');
   console.log('╚════════════════════════════════════════════════════════╝');

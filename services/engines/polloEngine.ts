@@ -5,6 +5,9 @@
 
 import { AIEngineInterface } from '../aiEngineInterface';
 import { POLLO_CONFIG, ImageGenerationParams, VideoGenerationParams } from '../apiConfig';
+import { safeLog, safeError } from '../errorHandler';
+import { performanceMonitor } from '../monitoring';
+import { enqueuePolloTask } from '../queue';
 
 export class PolloEngine implements AIEngineInterface {
   private apiKey: string;
@@ -28,97 +31,161 @@ export class PolloEngine implements AIEngineInterface {
    * 生成视频
    */
   async generateVideo(params: VideoGenerationParams, model: string): Promise<string | null> {
-    try {
-      // Pollo API endpoint for veo3-1
-      const endpoint = this.getEndpointByModel(model);
+    return enqueuePolloTask({
+      type: 'video',
+      priority: 'normal',
+      metadata: {
+        engine: 'pollo',
+        model,
+        prompt: params.prompt
+      },
+      execute: async () => {
+        // 生成任务ID用于监控
+        const monitoringTaskId = `pollo_video_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
-      // 第一步：创建视频生成任务
-      const createResponse = await fetch(`${this.baseURL}${endpoint}`, {
-        method: 'POST',
-        headers: {
-          'x-api-key': this.apiKey,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          input: {
-            images: [params.imageUrl],
-            prompt: params.prompt,
-            resolution: this.mapResolution(params.resolution || '720p'),
-            generateAudio: true
-          },
-          webhookUrl: undefined // 不使用webhook，采用轮询方式
-        })
-      });
+        // 开始性能监控
+        performanceMonitor.startTask(monitoringTaskId, 'pollo', 'video', model, params.prompt.length);
 
-      if (!createResponse.ok) {
-        const error = await createResponse.text();
-        console.error('Pollo视频生成任务创建失败:', error);
-        return null;
-      }
+        try {
+          // Pollo API endpoint for veo3-1
+          const endpoint = this.getEndpointByModel(model);
 
-      const createData = await createResponse.json();
+          // 第一步：创建视频生成任务（方案B-P1优先级3：自动重试）
+          let createResponse;
+          let createData;
+          let taskId: string | undefined;
+          const maxSubmitRetries = 3; // 最多重试3次
 
-      // Pollo API 返回格式：{code: 'SUCCESS', message: 'success', data: {taskId: '...', status: 'waiting'}}
-      // 或者直接返回 {id: '...', taskId: '...', task_id: '...', generationId: '...'}
-      let taskId: string | undefined;
+          for (let attempt = 1; attempt <= maxSubmitRetries; attempt++) {
+            try {
+              safeLog(`[Pollo] 提交任务 (尝试 ${attempt}/${maxSubmitRetries})...`);
+              performanceMonitor.recordSubmitAttempt(monitoringTaskId);
 
-      if (createData.data) {
-        // 数据在 data 字段内（注意：Pollo返回的是驼峰命名 taskId，不是下划线 task_id）
-        taskId = createData.data.taskId || createData.data.id || createData.data.task_id || createData.data.generationId;
-      } else {
-        // 数据在顶层
-        taskId = createData.taskId || createData.id || createData.task_id || createData.generationId;
-      }
+              createResponse = await fetch(`${this.baseURL}${endpoint}`, {
+                method: 'POST',
+                headers: {
+                  'x-api-key': this.apiKey,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                  input: {
+                    images: [params.imageUrl],
+                    prompt: params.prompt,
+                    resolution: this.mapResolution(params.resolution || '720p'),
+                    generateAudio: true
+                  },
+                  webhookUrl: undefined // 不使用webhook，采用轮询方式
+                })
+              });
 
-      if (!taskId) {
-        console.error('Pollo未返回taskId:', createData);
-        return null;
-      }
+              if (!createResponse.ok) {
+                const error = await createResponse.text();
+                throw new Error(`HTTP ${createResponse.status}: ${error}`);
+              }
 
-      console.log(`[Pollo] 视频任务已提交: ${taskId}`);
+              createData = await createResponse.json();
 
-      // 第二步：轮询任务状态
-      let maxRetries = 120; // 最多等待10分钟
-      let retryCount = 0;
+              // Pollo API 返回格式：{code: 'SUCCESS', message: 'success', data: {taskId: '...', status: 'waiting'}}
+              // 或者直接返回 {id: '...', taskId: '...', task_id: '...', generationId: '...'}
+              if (createData.data) {
+                // 数据在 data 字段内（注意：Pollo返回的是驼峰命名 taskId，不是下划线 task_id）
+                taskId = createData.data.taskId || createData.data.id || createData.data.task_id || createData.data.generationId;
+              } else {
+                // 数据在顶层
+                taskId = createData.taskId || createData.id || createData.task_id || createData.generationId;
+              }
 
-      while (retryCount < maxRetries) {
-        await new Promise(resolve => setTimeout(resolve, 5000));
+              if (taskId) {
+                safeLog(`[Pollo] 视频任务已提交: ${taskId}`);
+                performanceMonitor.recordSubmitSuccess(monitoringTaskId);
+                break; // 成功，跳出重试循环
+              } else {
+                throw new Error('未返回 taskId');
+              }
+            } catch (submitError: any) {
+              safeError(`[Pollo] 提交尝试 ${attempt} 失败:`, submitError.message);
 
-        const statusResponse = await fetch(`${this.baseURL}/generation/${taskId}`, {
-          method: 'GET',
-          headers: {
-            'x-api-key': this.apiKey
+              if (attempt < maxSubmitRetries) {
+                const delay = attempt * 2000; // 2秒、4秒、6秒
+                safeLog(`[Pollo] ${delay / 1000}秒后重试...`);
+                await new Promise(resolve => setTimeout(resolve, delay));
+              } else {
+                safeError('[Pollo] 提交失败，已重试3次');
+                performanceMonitor.failTask(monitoringTaskId, '提交失败，已重试3次', 'network');
+                return null;
+              }
+            }
           }
-        });
 
-        if (statusResponse.ok) {
-          const statusData = await statusResponse.json();
-
-          if (statusData.status === 'completed' && statusData.video_url) {
-            return statusData.video_url;
-          }
-
-          if (statusData.status === 'succeeded' && statusData.output && statusData.output.video_url) {
-            return statusData.output.video_url;
-          }
-
-          if (statusData.status === 'failed' || statusData.status === 'error') {
-            console.error('Pollo视频生成失败:', statusData.error || statusData.message);
+          if (!taskId) {
+            safeError('Pollo未返回taskId:', createData);
+            performanceMonitor.failTask(monitoringTaskId, '未返回taskId', 'api');
             return null;
           }
 
-          // 状态为 processing/pending/queued，继续等待
+          // 第二步：轮询任务状态（优化：指数退避策略）
+          let maxRetries = 120; // 最多等待10分钟
+          let retryCount = 0;
+          let interval = 1000; // 初始1秒
+          const maxInterval = 8000; // 最大8秒
+
+          while (retryCount < maxRetries) {
+            // 指数退避：首次立即，后续动态调整间隔
+            if (retryCount > 0) {
+              await new Promise(resolve => setTimeout(resolve, interval));
+            }
+
+            performanceMonitor.recordPoll(monitoringTaskId);
+
+            const statusResponse = await fetch(`${this.baseURL}/generation/${taskId}`, {
+              method: 'GET',
+              headers: {
+                'x-api-key': this.apiKey
+              }
+            });
+
+            if (statusResponse.ok) {
+              const statusData = await statusResponse.json();
+
+              if (statusData.status === 'completed' && statusData.video_url) {
+                safeLog(`[Pollo] 视频生成成功: ${statusData.video_url}`);
+                performanceMonitor.completeTask(monitoringTaskId, statusData.video_url.length);
+                return statusData.video_url;
+              }
+
+              if (statusData.status === 'succeeded' && statusData.output && statusData.output.video_url) {
+                safeLog(`[Pollo] 视频生成成功: ${statusData.output.video_url}`);
+                performanceMonitor.completeTask(monitoringTaskId, statusData.output.video_url.length);
+                return statusData.output.video_url;
+              }
+
+              if (statusData.status === 'failed' || statusData.status === 'error') {
+                safeError('Pollo视频生成失败:', statusData.error || statusData.message);
+                performanceMonitor.failTask(monitoringTaskId, statusData.error || statusData.message || '视频生成失败', 'api');
+                return null;
+              }
+
+              // 状态为 processing/pending/queued，动态调整轮询间隔
+              if (statusData.status === 'processing' || statusData.status === 'pending') {
+                interval = Math.min(interval * 1.3, maxInterval); // 处理中，间隔增长30%
+              } else if (statusData.status === 'queued') {
+                interval = Math.min(interval * 1.5, maxInterval); // 排队中，间隔增长50%
+              }
+            }
+
+            retryCount++;
+          }
+
+          safeError('Pollo视频生成超时');
+          performanceMonitor.timeoutTask(monitoringTaskId);
+          return null;
+        } catch (error) {
+          safeError('Pollo视频生成异常:', error);
+          performanceMonitor.failTask(monitoringTaskId, String(error), 'unknown');
+          return null;
         }
-
-        retryCount++;
       }
-
-      console.error('Pollo视频生成超时');
-      return null;
-    } catch (error) {
-      console.error('Pollo视频生成异常:', error);
-      return null;
-    }
+    });
   }
 
   /**

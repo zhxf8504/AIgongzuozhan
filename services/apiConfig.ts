@@ -16,6 +16,7 @@ export interface ImageGenerationParams {
   imageSize?: string;
   referenceImages?: string[]; // Base64 or URLs
   numberOfImages?: number;
+  scenario?: 'blend'; // 仅 BLEND 节点设置，触发 gpt-image-2-all 新规范分支
 }
 
 export interface VideoGenerationParams {
@@ -31,34 +32,32 @@ export interface VideoGenerationParams {
 // KegeAI配置 (api.kegeai.top)
 export const KEGE_AI_CONFIG: APIConfig = {
   baseURL: 'https://api.kegeai.top',
-  apiKey: 'sk-RnYoDZpPopwxt4WQZparR2X8IcAcyAgxIxcMo0m9Xss6R7nR',
-  timeout: 120000 // 2分钟
+  apiKey: '',
+  timeout: 300000 // 5分钟
 };
 
 // Volcano配置 (火山引擎)
 export const VOLCANO_CONFIG: APIConfig = {
   baseURL: 'https://ark.cn-beijing.volces.com/api/v3',
-  apiKey: '50201278-fa96-48bf-91ef-b6b01a541ccc',
-  timeout: 120000
+  apiKey: '',
+  timeout: 300000 // 5分钟
 };
 
 // MiniMax配置 (海螺AI)
 export const MINIMAX_CONFIG: APIConfig = {
-  baseURL: 'https://api.minimaxi.com/v1',
-  apiKey: 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJHcm91cE5hbWUiOiLml6XnhafluILngqvlvanmmbrmmJ_kvKDlqpIiLCJVc2VyTmFtZSI6IuaXpeeFp-W4gueCq-W9qeaZuuaYn-S8oOWqkiIsIkFjY291bnQiOiIiLCJTdWJqZWN0SUQiOiIyMDAwMDk4MzE4MTE3NTA3MTg2IiwiUGhvbmUiOiIxNzc2MzM5NTY5MSIsIkdyb3VwSUQiOiIyMDAwMDk4MzE4MTEzMzEyODgyIiwiUGFnZU5hbWUiOiIiLCJNYWlsIjoiIiwiQ3JlYXRlVGltZSI6IjIwMjUtMTItMjQgMTA6MjQ6MjQiLCJUb2tlblR5cGUiOjEsImlzcyI6Im1pbmltYXgifQ.US5tYrmsvkggbiWLa8MSaTsEFSVB1szJY-bSoFx2A7Ia5Orghj5APJOkFVrzmEpVQejoSHmKihGAtmWppwsxdySVce96-5_4YJWfzN40olsFfX3Xw3eDQxyRj3O9H4mizf9RegUU5wsJRjHqQBCIX208ZTuCwfou0WaWShTxOwEAKLm6aRuEOU5w29PFGj4_y6yGIdivcGKqjg2sn4JU-iIJC0eYmgFB-q2gnep6vsdzfbfzvpdvKFv6nlfAxLM-22EmT_OpwD4hv_d7PZKi6rsbmkLEVjIkaV9xnXwSC6IsB9At7g8zu6QXNbHMfnU6dpQGyf6g08x1gDh1yP4kug',
+  baseURL: 'https://api.minimaxi.com/v1', // ✅ 官方文档确认：https://api.minimaxi.com
+  apiKey: '',
   timeout: 300000 // 5分钟（视频生成较慢）
-};
-
-// Pollo配置
-export const POLLO_CONFIG: APIConfig = {
-  baseURL: 'https://pollo.ai/api/platform',
-  apiKey: 'pollo_zPUcCUldWQEnr2uDmFDSqwtbpn0Z4peczSzXbWbrnqI8',
-  timeout: 300000
 };
 
 // 模型映射
 export const MODEL_MAPPING = {
   // KegeAI 图片模型
+  'gpt-image-2': {
+    engine: 'kegeai',
+    actualModel: 'gpt-image-2',
+    type: 'image'
+  },
   'gemini-3-pro-image-preview': {
     engine: 'kegeai',
     actualModel: 'gemini-3-pro-image-preview',
@@ -71,9 +70,9 @@ export const MODEL_MAPPING = {
   },
 
   // Volcano 图片模型
-  'doubao-seedream-4-5-251128': {
+  'doubao-seedream-5-0-260128': {
     engine: 'volcano',
-    actualModel: 'doubao-seedream-4-5-251128',
+    actualModel: 'doubao-seedream-5-0-260128',
     type: 'image'
   },
 
@@ -100,9 +99,9 @@ export const MODEL_MAPPING = {
     actualModel: 'veo3.1-pro',
     type: 'video'
   },
-  'grok-video-3': {
+  'grok-video-3-10s': {
     engine: 'kegeai',
-    actualModel: 'grok-video-3',
+    actualModel: 'grok-video-3-10s',
     type: 'video'
   },
 
@@ -129,29 +128,64 @@ export const MODEL_MAPPING = {
     actualModel: 'MiniMax-Hailuo-2.3', // 首帧、文生视频模式
     type: 'video'
   },
-
-  // Pollo 视频模型
-  'pollo-sora-2': {
-    engine: 'pollo',
-    actualModel: 'sora-v2',
-    type: 'video'
-  },
-  'pollo-veo-3.1': {
-    engine: 'pollo',
-    actualModel: 'veo-3.1',
-    type: 'video'
-  }
 } as const;
 
 export type ModelName = keyof typeof MODEL_MAPPING;
-export type EngineName = 'kegeai' | 'volcano' | 'minimax' | 'pollo';
+export type EngineName = 'kegeai' | 'volcano' | 'minimax';
 
 /**
- * 从 LocalStorage 读取运行时配置
+ * 从后端获取令牌池配置
+ *
+ * @param engine - 引擎名称
+ * @returns API配置对象或null
+ */
+async function fetchTokenFromBackend(engine: EngineName): Promise<APIConfig | null> {
+  try {
+    const token = localStorage.getItem('dazzling_star_token');
+
+    if (!token) {
+      console.warn(`[${engine}] 未登录，无法从后端获取令牌`);
+      return null;
+    }
+
+    const response = await fetch(`/api/tokens/${engine}`, {
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      }
+    });
+
+    if (!response.ok) {
+      console.warn(`[${engine}] 从后端获取令牌失败: ${response.status}`);
+      return null;
+    }
+
+    const data = await response.json();
+
+    if (data.success && data.data?.apiKey && data.data?.baseURL) {
+      console.log(`[${engine}] 成功从后端令牌池获取配置`);
+      return {
+        baseURL: data.data.baseURL,
+        apiKey: data.data.apiKey,
+        timeout: 120000
+      };
+    }
+
+    return null;
+  } catch (error) {
+    console.error(`[${engine}] 从后端获取令牌异常:`, error);
+    return null;
+  }
+}
+
+/**
+ * 从缓存读取运行时配置
  *
  * 优先级：
- * 1. LocalStorage 中的用户自定义配置
- * 2. 代码中硬编码的默认配置
+ * 1. 后端令牌池（自动从服务器获取最新令牌）
+ * 2. LocalStorage 中的用户自定义配置
+ * 3. 代码中硬编码的默认配置
  *
  * @param engine - 引擎名称
  * @returns API配置对象
@@ -179,12 +213,33 @@ export function resolveProviderRuntimeConfig(engine: EngineName): APIConfig {
   const defaultConfigs: Record<EngineName, APIConfig> = {
     kegeai: KEGE_AI_CONFIG,
     volcano: VOLCANO_CONFIG,
-    minimax: MINIMAX_CONFIG,
-    pollo: POLLO_CONFIG
+    minimax: MINIMAX_CONFIG
   };
 
   console.log(`[${engine}] 使用默认配置`);
   return defaultConfigs[engine];
+}
+
+/**
+ * 异步获取 API 配置（优先从后端令牌池获取）
+ *
+ * 优先级：
+ * 1. 后端令牌池（需要登录）
+ * 2. LocalStorage 用户配置
+ * 3. 硬编码默认配置
+ *
+ * @param engine - 引擎名称
+ * @returns API配置对象
+ */
+export async function resolveProviderRuntimeConfigAsync(engine: EngineName): Promise<APIConfig> {
+  // 1. 尝试从后端令牌池获取
+  const backendConfig = await fetchTokenFromBackend(engine);
+  if (backendConfig) {
+    return backendConfig;
+  }
+
+  // 2. 降级到同步方法（LocalStorage 或默认配置）
+  return resolveProviderRuntimeConfig(engine);
 }
 
 /**

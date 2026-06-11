@@ -31,7 +31,7 @@ backend/
 │   │   └── auth.ts       # JWT认证中间件
 │   ├── utils/            # 工具函数
 │   │   ├── jwt.ts        # JWT工具
-│   │   └── oss.ts        # 阿里云OSS工具
+│   │   └── oss.ts        # 腾讯云COS工具
 │   └── server.ts         # 服务器入口
 ├── .env.example          # 环境变量模板
 ├── .gitignore
@@ -57,7 +57,7 @@ npm install
 cp .env.example .env
 ```
 
-编辑 `.env` 文件，填入数据库、JWT密钥、阿里云OSS配置等。
+编辑 `.env` 文件，填入数据库、JWT密钥、腾讯云COS配置等。
 
 ### 3. 安装并启动 PostgreSQL
 
@@ -229,7 +229,7 @@ Authorization: Bearer <token>
 ```json
 {
   "message": "Image uploaded successfully",
-  "url": "https://dazzling-star-images.oss-cn-hangzhou.aliyuncs.com/images/1/1234567890_abc123.png"
+  "url": "https://dazzling-star-images.cos.ap-guangzhou.myqcloud.com/images/1/1234567890_abc123.png"
 }
 ```
 

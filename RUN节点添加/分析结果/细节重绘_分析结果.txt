@@ -1,0 +1,156 @@
+🔍 开始分析工作流 JSON...
+
+📂 文件路径: F:\AI生产力\.claude\炫彩智星ai短剧工作站\RUN节点添加\workflows\细节重绘_api.json
+
+═══════════════════════════════════════════════════════════════
+📊 工作流统计
+═══════════════════════════════════════════════════════════════
+总节点数: 24
+主要输入节点: 1
+可调参数节点: 4
+其他节点: 19
+
+═══════════════════════════════════════════════════════════════
+📷 主要输入节点（图片输入）
+═══════════════════════════════════════════════════════════════
+
+✅ 节点 ID: 17
+   类型: LoadImage
+   标题: Load Image
+   用途: 接收输入图片
+   - 字段: image
+     当前值: 45b2575096e34d082387dcc337f61a370978ee929b55313f599cbb7a5b23d0e7.png
+     用途: 输入图片文件名
+
+═══════════════════════════════════════════════════════════════
+⚙️  可调参数节点（推荐暴露给用户）
+═══════════════════════════════════════════════════════════════
+
+✅ 节点 ID: 5
+   类型: CLIPTextEncode
+   标题: CLIP Text Encode (Prompt)
+   说明: 文本编码节点（提示词）
+   用途: 正向/负向提示词
+   可调字段:
+   - text
+     当前值: 丑陋的，残缺的，低质量
+     用途: 文本提示词
+
+✅ 节点 ID: 7
+   类型: KSampler
+   标题: KSampler
+   说明: 采样器节点
+   用途: 控制生成质量和随机性
+   可调字段:
+   - seed
+     当前值: 359673178227210
+     用途: 随机种子（控制生成结果的随机性）
+   - steps
+     当前值: 9
+     用途: 采样步数（影响生成质量，步数越多越精细）
+   - cfg
+     当前值: 1
+     用途: CFG强度（提示词引导强度，越高越贴合提示词）
+   - sampler_name
+     当前值: uni_pc
+     用途: 采样器类型
+   - scheduler
+     当前值: simple
+     用途: 调度器类型
+   - denoise
+     当前值: 0.12000000000000002
+     用途: 去噪强度/重绘强度（控制重绘程度，0=不变，1=完全重绘）
+
+✅ 节点 ID: 21
+   类型: ImageResizeKJv2
+   标题: Resize Image v2
+   说明: 图片尺寸调整v2
+   用途: 输出图片尺寸和缩放方法
+   可调字段:
+   - width
+     当前值: 2048
+     用途: 输出图片宽度
+   - height
+     当前值: 2048
+     用途: 输出图片高度
+   - upscale_method
+     当前值: nearest-exact
+     用途: 缩放算法（如 lanczos、nearest）
+   - keep_proportion
+     当前值: resize
+     用途: 需要手动确认用途
+   - pad_color
+     当前值: 0, 0, 0
+     用途: 需要手动确认用途
+   - crop_position
+     当前值: center
+     用途: 需要手动确认用途
+   - divisible_by
+     当前值: 16
+     用途: 需要手动确认用途
+   - device
+     当前值: cpu
+     用途: 需要手动确认用途
+
+✅ 节点 ID: 28
+   类型: PrimitiveString
+   标题: String
+   说明: 字符串输入节点
+   用途: 提示词或文本配置
+   可调字段:
+   - value
+     当前值: 丰富的细节，8k, 细节明确,
+     用途: 字符串值（通常是提示词或配置）
+
+═══════════════════════════════════════════════════════════════
+📋 其他节点（通常不需要调整）
+═══════════════════════════════════════════════════════════════
+- 节点 1: UNETLoader (Load Diffusion Model)
+- 节点 2: CLIPLoader (Load CLIP)
+- 节点 3: LoraLoaderModelOnly (LoraLoaderModelOnly)
+- 节点 4: CLIPTextEncode (CLIP Text Encode (Prompt))
+- 节点 8: PathchSageAttentionKJ (Patch Sage Attention KJ)
+- 节点 10: VAELoader (Load VAE)
+- 节点 13: VAEEncode (VAE Encode)
+- 节点 14: VAEDecode (VAE Decode)
+- 节点 18: Image Comparer (rgthree) (Image Comparer (rgthree))
+- 节点 23: PreviewImage (Preview Image)
+- 节点 24: Qwen3_VQA (Qwen3 VQA)
+- 节点 27: Text Concatenate (Text Concatenate)
+- 节点 29: PreviewAny (Preview as Text)
+- 节点 30: PMRF (PMRF)
+- 节点 31: PreviewImage (Preview Image)
+- 节点 32: SaveImage (Save Image)
+- 节点 35: PreviewAny (Preview as Text)
+- 节点 37: CR Text Replace (🔤 CR Text Replace)
+- 节点 38: easy showAnything (Show Any)
+
+═══════════════════════════════════════════════════════════════
+💡 配置建议（复制到文档中）
+═══════════════════════════════════════════════════════════════
+
+### 节点参数映射
+
+| 参数用途 | 节点 ID | 字段名 | 节点类型 | 当前值 |
+|---------|--------|-------|----------|--------|
+| 图片输入 | 17 | image | LoadImage | 45b2575096e34d082387dcc337f61a370978ee929b55313f599cbb7a5b23d0e7.png |
+| 文本提示词 | 5 | text | CLIPTextEncode | 丑陋的，残缺的，低质量 |
+| 随机种子（控制生成结果的随机性） | 7 | seed | KSampler | 359673178227210 |
+| 采样步数（影响生成质量，步数越多越精细） | 7 | steps | KSampler | 9 |
+| CFG强度（提示词引导强度，越高越贴合提示词） | 7 | cfg | KSampler | 1 |
+| 采样器类型 | 7 | sampler_name | KSampler | uni_pc |
+| 调度器类型 | 7 | scheduler | KSampler | simple |
+| 去噪强度/重绘强度（控制重绘程度，0=不变，1=完全重绘） | 7 | denoise | KSampler | 0.12000000000000002 |
+| 输出图片宽度 | 21 | width | ImageResizeKJv2 | 2048 |
+| 输出图片高度 | 21 | height | ImageResizeKJv2 | 2048 |
+| 缩放算法（如 lanczos、nearest） | 21 | upscale_method | ImageResizeKJv2 | nearest-exact |
+| 需要手动确认用途 | 21 | keep_proportion | ImageResizeKJv2 | resize |
+| 需要手动确认用途 | 21 | pad_color | ImageResizeKJv2 | 0, 0, 0 |
+| 需要手动确认用途 | 21 | crop_position | ImageResizeKJv2 | center |
+| 需要手动确认用途 | 21 | divisible_by | ImageResizeKJv2 | 16 |
+| 需要手动确认用途 | 21 | device | ImageResizeKJv2 | cpu |
+| 字符串值（通常是提示词或配置） | 28 | value | PrimitiveString | 丰富的细节，8k, 细节明确, |
+
+✅ 分析完成！
+
+📝 请根据以上建议，确认哪些参数需要暴露给用户调整。

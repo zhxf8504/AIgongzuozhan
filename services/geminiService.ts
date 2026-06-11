@@ -1,21 +1,18 @@
 
-import { GoogleGenAI, Type, GenerateContentResponse } from "@google/genai";
 import { SYSTEM_PROMPT, CAMERA_MOVEMENTS } from "../constants";
-import { aiRouter } from "./aiEngineRouter";
-import { ModelName, resolveProviderRuntimeConfig } from "./apiConfig";
-import { fetchPost } from "./apiClient";
 import { safeLog, safeError } from "./errorHandler";
+import { aiRouter } from "./aiEngineRouter";
+import { ModelName } from "./apiConfig";
+import { request } from "./backendApi";
+import { compressBase64Image } from "../utils/imageCompression";
+import { BlendImage } from "../types";
 
 // 剧本分析使用火山AI的doubao-seed-1-6-vision-250815模型
 export const analyzeScript = async (script: string) => {
   try {
-    const config = resolveProviderRuntimeConfig('volcano');
-
-    const response = await fetchPost(
-      `${config.baseURL}/chat/completions`,
-      config,
-      'volcano',
-      {
+    const data = await request('/api/proxy/volcano/text', {
+      method: 'POST',
+      body: JSON.stringify({
         model: 'doubao-seed-1-6-vision-250815',
         max_completion_tokens: 65535,
         messages: [
@@ -30,10 +27,9 @@ export const analyzeScript = async (script: string) => {
         ],
         reasoning_effort: 'medium',
         response_format: { type: 'json_object' }
-      }
-    );
+      })
+    });
 
-    const data = await response.json();
     const content = data.choices?.[0]?.message?.content || '{}';
 
     // 尝试解析JSON
@@ -58,13 +54,9 @@ export const analyzeScript = async (script: string) => {
 // 提示词生成使用火山AI的doubao-seed-1-6-vision-250815模型
 async function generateTextWithVolcano(prompt: string): Promise<string> {
   try {
-    const config = resolveProviderRuntimeConfig('volcano');
-
-    const response = await fetchPost(
-      `${config.baseURL}/chat/completions`,
-      config,
-      'volcano',
-      {
+    const data = await request('/api/proxy/volcano/text', {
+      method: 'POST',
+      body: JSON.stringify({
         model: 'doubao-seed-1-6-vision-250815',
         max_completion_tokens: 4096,
         messages: [
@@ -77,10 +69,9 @@ async function generateTextWithVolcano(prompt: string): Promise<string> {
             content: prompt
           }
         ]
-      }
-    );
+      })
+    });
 
-    const data = await response.json();
     return data.choices?.[0]?.message?.content || '';
   } catch (error) {
     safeError('[Volcano] 文本生成失败:', error);
@@ -140,27 +131,27 @@ ${type === 'character' ? 'Character' : 'Scene'} information: ${info}${additional
   const defaultPrompt = `${type === 'character' ? 'Character' : 'Scene'} design: ${info}. ${styleDescription}. High quality, professional, detailed, 8K resolution, no text.${additionalRequirements}`;
 
   // ========== 详细日志：提示词生成 ==========
-  console.log(`\n✨ ========== ${type === 'character' ? '角色' : '场景'}提示词生成 ==========`);
-  console.log('🎨 风格:', style, '→', styleDescription.substring(0, 80) + '...');
-  console.log('📝 输入信息长度:', info.length, '字符');
-  console.log('🤖 调用 AI 生成英文提示词...');
+  safeLog(`\n✨ ========== ${type === 'character' ? '角色' : '场景'}提示词生成 ==========`);
+  safeLog('🎨 风格:', style, '→', styleDescription.substring(0, 80) + '...');
+  safeLog('📝 输入信息长度:', info.length, '字符');
+  safeLog('🤖 调用 AI 生成英文提示词...');
   // =========================================
 
   try {
     const aiGeneratedPrompt = await generateTextWithVolcano(promptInstruction);
 
     if (aiGeneratedPrompt && aiGeneratedPrompt.trim().length > 0) {
-      console.log(`✅ [${type === 'character' ? '角色' : '场景'}] AI生成提示词成功, 长度:`, aiGeneratedPrompt.length);
-      console.log('========================================\n');
+      safeLog(`✅ [${type === 'character' ? '角色' : '场景'}] AI生成提示词成功, 长度:`, aiGeneratedPrompt.length);
+      safeLog('========================================\n');
       return aiGeneratedPrompt;
     }
 
-    console.warn(`⚠️  [${type === 'character' ? '角色' : '场景'}] AI生成提示词失败或返回空，使用默认提示词`);
-    console.log('========================================\n');
+    safeLog(`⚠️  [${type === 'character' ? '角色' : '场景'}] AI生成提示词失败或返回空，使用默认提示词`);
+    safeLog('========================================\n');
     return defaultPrompt;
   } catch (error) {
-    console.error(`❌ [${type === 'character' ? '角色' : '场景'}] 提示词生成异常，使用默认提示词:`, error);
-    console.log('========================================\n');
+    safeError(`❌ [${type === 'character' ? '角色' : '场景'}] 提示词生成异常，使用默认提示词:`, error);
+    safeLog('========================================\n');
     return defaultPrompt;
   }
 };
@@ -169,42 +160,49 @@ export const generateImage = async (
   prompt: string,
   aspectRatio: string = "16:9",
   model: ModelName = 'gemini-3-pro-image-preview',
-  referenceImages?: string[]
+  referenceImages?: string[],
+  options?: { scenario?: 'blend' }
 ) => {
   try {
-    // ========== 详细日志：发送给AI的数据 ==========
-    console.log('\n🎨 ========== 图片生成请求 ==========');
-    console.log('📌 模型:', model);
-    console.log('📐 画幅比例:', aspectRatio);
-    console.log('📝 提示词长度:', prompt.length, '字符');
-    console.log('📝 完整提示词:\n', prompt);
+    safeLog('\n🎨 [geminiService] ========== 图片生成请求 ==========');
+    safeLog('📌 [geminiService] 模型:', model);
+    safeLog('📐 [geminiService] 画幅比例:', aspectRatio);
+    safeLog('📝 [geminiService] 提示词长度:', prompt.length, '字符');
 
     if (referenceImages && referenceImages.length > 0) {
-      console.log('🖼️  参考图数量:', referenceImages.length);
-      referenceImages.forEach((img, idx) => {
-        const preview = img.startsWith('data:')
-          ? `[Base64] ${img.substring(0, 100)}...`
-          : img;
-        console.log(`   参考图${idx + 1}:`, preview);
-      });
+      safeLog('🖼️  [geminiService] 参考图数量:', referenceImages.length);
     } else {
-      console.log('🖼️  参考图: 无');
+      safeLog('🖼️  [geminiService] 参考图: 无');
     }
-    console.log('========================================\n');
-    // ============================================
+    if (options?.scenario) {
+      safeLog('🟣 [geminiService] 场景:', options.scenario);
+    }
+    safeLog('========================================\n');
 
+    safeLog('🔄 [geminiService] 调用 aiRouter.generateImage...');
     // 使用统一的API路由器
     const result = await aiRouter.generateImage(model, {
       prompt,
       aspectRatio,
       numberOfImages: 1,
-      ...(referenceImages && referenceImages.length > 0 && { referenceImages })
+      ...(referenceImages && referenceImages.length > 0 && { referenceImages }),
+      ...(options?.scenario && { scenario: options.scenario })
     });
 
-    console.log('✅ 图片生成成功');
+    safeLog('🔍 [geminiService] aiRouter.generateImage 返回值类型:', typeof result);
+    safeLog('🔍 [geminiService] aiRouter.generateImage 返回值:', result ? (result.startsWith('data:') ? '[Base64 图片数据，长度:' + result.length + ']' : result) : 'null');
+
+    if (result) {
+      safeLog('✅ [geminiService] 图片生成成功');
+    } else {
+      safeError('❌ [geminiService] 图片生成失败，返回 null');
+    }
+
     return result;
   } catch (error) {
-    console.error('❌ 图片生成失败:', error);
+    safeError('❌ [geminiService] 图片生成异常:', error);
+    safeError('❌ [geminiService] 异常详情:', error instanceof Error ? error.message : String(error));
+    safeError('❌ [geminiService] 异常堆栈:', error instanceof Error ? error.stack : '无');
     return null;
   }
 };
@@ -274,22 +272,43 @@ ${scenePrompt}
 
 export const generateBlendImage = async (
   prompt: string,
-  referenceImages: string[],
+  blendImages: BlendImage[],
   aspectRatio: string = "16:9",
   model: ModelName = 'gemini-3-pro-image-preview'
 ) => {
   try {
+    safeLog('🎨 [generateBlendImage] ========== 溶图请求 ==========');
+    safeLog('📊 [generateBlendImage] 参考图数量:', blendImages.length);
+    safeLog('📊 [generateBlendImage] 画幅比例:', aspectRatio);
+    safeLog('📊 [generateBlendImage] 模型:', model);
+    safeLog('📊 [generateBlendImage] 提示词:', prompt.substring(0, 150) + '...');
+    blendImages.forEach((img, i) => safeLog(`  [${i}] ${img.role}: ${img.label}`));
+
+    // 提取URL数组传递给后端
+    const imageUrls = blendImages.map(img => img.url);
+    safeLog('📊 [generateBlendImage] 有效图片数量:', imageUrls.length);
+
     // 直接调用 generateImage 函数（和人物节点使用同样的代码路径）
+    // GPT Image 2 在后端走标准 /v1/images/edits 接口，不再传 scenario
+    safeLog('🔄 [generateBlendImage] 调用 generateImage...');
     const result = await generateImage(
       prompt,
       aspectRatio,
       model,
-      referenceImages // 传递参考图数组
+      imageUrls
     );
+
+    if (result) {
+      safeLog('✅ [generateBlendImage] 溶图成功，结果长度:', result.length);
+    } else {
+      safeError('❌ [generateBlendImage] 溶图失败，返回 null');
+    }
 
     return result;
   } catch (error) {
-    console.error('溶图生成失败:', error);
+    safeError('❌ [generateBlendImage] 溶图生成异常:', error);
+    safeError('❌ [generateBlendImage] 错误详情:', error instanceof Error ? error.message : String(error));
+    safeError('❌ [generateBlendImage] 错误堆栈:', error instanceof Error ? error.stack : '无');
     return null;
   }
 };
@@ -367,31 +386,70 @@ export const generateDirectorImage = async (
 };
 
 export const generateStoryboardPrompt = async (
-  upstreamImageDescription: string,
-  userPrompt: string = ""
+  referenceImages: string[],
+  userNote: string = "",
+  editPrompt: string = ""
 ) => {
-  // 固定模板 + 用户输入（不再调用AI生成详细描述）
-  const finalPrompt = `Based on the reference image, create a story and generate a professional 3x3 storyboard grid with 9 different shots from various angles and shot sizes. Ensure character appearance, clothing, and environment remain consistent across all panels. Maintain consistent color grading throughout. ${userPrompt || ''}`;
+  // 判断是否有参考图，选择不同的模板
+  const hasReferenceImages = referenceImages.length > 0;
 
-  console.log('[分镜] 使用固定模板 + 用户输入, 长度:', finalPrompt.length);
+  // 模板1：有参考图 - 基于上游参考图生成分镜，保持角色一致性
+  const referenceBasedTemplate = `Based on the provided reference images (Image 1 to Image ${referenceImages.length}), generate a professional storyboard grid. All panels must maintain consistent character appearance, clothing, and environment with the reference images. 16:9 aspect ratio for all panels. No text, no subtitles, no captions in the image. consistent character design, visual continuity across all panels, highly detailed, professional storyboard, 8K resolution.`;
+
+  // 模板2：无参考图 - 纯文本生成分镜
+  const textOnlyTemplate = `Generate a professional storyboard grid with multiple panels showing different scenes and angles. 16:9 aspect ratio for all panels. No text, no subtitles, no captions in the image. Maintain consistent character design and visual style across all panels, highly detailed, professional storyboard, cinematic composition, 8K resolution.`;
+
+  // 系统保真提示词（v3.1.0）：仅在有参考图时使用
+  const systemFidelityPrompt = `严格保持参考图中的人物五官（脸型、眼睛大小、鼻梁高度、嘴巴形状）、发型、服装颜色和款式完全一致，禁止五官变形，禁止比例失调，禁止风格突变。Strictly preserve all facial features (face shape, eye size, nose bridge height, mouth shape), hairstyle, clothing color and style from the reference images. Absolutely no facial distortion, no proportion changes, no style shifts. Each panel must show the exact same character appearance.`;
+
+  // 根据是否有参考图选择模板
+  let finalPrompt = hasReferenceImages ? referenceBasedTemplate : textOnlyTemplate;
+
+  // 只有在有参考图时才追加系统保真提示词
+  if (hasReferenceImages) {
+    finalPrompt += ` ${systemFidelityPrompt}`;
+  }
+
+  if (userNote && userNote.trim()) {
+    finalPrompt += ` ${userNote.trim()}`;
+  }
+
+  if (editPrompt && editPrompt.trim()) {
+    finalPrompt += ` ${editPrompt.trim()}`;
+  }
+
+  console.log('[分镜] 提示词拼接完成 (v3.3.0 支持多参考图模式):');
+  console.log('  - 模式:', hasReferenceImages ? `多参考图模式 (${referenceImages.length} 张)` : '纯文本模式');
+  console.log('  - 固定模板长度:', hasReferenceImages ? referenceBasedTemplate.length : textOnlyTemplate.length);
+  if (hasReferenceImages) {
+    console.log('  - 系统保真提示词长度:', systemFidelityPrompt.length);
+  }
+  console.log('  - 用户补充说明(userNote):', userNote || '(空)');
+  console.log('  - 编辑提示词(prompt):', editPrompt || '(空)');
+  console.log('  - 最终提示词长度:', finalPrompt.length);
+
   return finalPrompt;
 };
 
 export const generateStoryboardImage = async (
   prompt: string,
-  referenceImage: string,
+  referenceImages: string[],
   aspectRatio: string = "16:9",
-  model: ModelName = 'gemini-3-pro-image-preview'
+  model: ModelName = 'gpt-image-2'
 ) => {
   try {
-    // 直接调用 generateImage 函数（和人物节点使用同样的代码路径）
+    // 过滤有效图片
+    const validImages = referenceImages.filter(img => img && img.length > 0);
+
+    // 直接调用 generateImage，支持多参考图
     const result = await generateImage(
       prompt,
       aspectRatio,
       model,
-      [referenceImage] // 将参考图作为数组传递
+      validImages.length > 0 ? validImages : [] // 有参考图传数组，无参考图传空数组
     );
 
+    console.log('[分镜] 图片生成完成，模式:', validImages.length > 0 ? `多参考图模式 (${validImages.length} 张)` : '纯文本模式');
     return result;
   } catch (error) {
     console.error('分镜图片生成失败:', error);
@@ -399,49 +457,156 @@ export const generateStoryboardImage = async (
   }
 };
 
+/**
+ * v3.6.0 超分功能（使用 gemini-3-pro-image-preview 模拟超分效果）
+ * 通过图生图方式提升清晰度，支持2K/4K/8K和宽高比控制
+ * @param imageUrl - 输入图片的URL或Base64
+ * @param resolution - 分辨率档位 (2K/4K/8K)
+ * @param aspectRatio - 宽高比 (16:9/9:16/1:1/4:3)
+ * @param userNote - 用户补充说明
+ */
 export const upscaleImage = async (
   imageUrl: string,
-  scale: number = 2,
+  resolution: string = '2K',
+  aspectRatio: string = '16:9',
   userNote: string = ""
-) => {
-  // 超分功能：使用火山引擎的图生图功能
-  // 使用 doubao-seedream-4-5-251128 模型
+): Promise<string | null> => {
   try {
-    const basePrompt = `Upscale this image to ${scale}x resolution while keeping a natural look. Refine subtle details and textures without over-sharpening. Maintain original style and lighting for a clean, high-quality ${scale === 2 ? '2K' : '4K'} output.`;
-    const prompt = userNote
-      ? `${basePrompt}\n\nAdditional requirements: ${userNote}`
-      : basePrompt;
+    console.log('\n🔍 ========== 清晰度提升处理 (v3.6.0 后端代理) ==========');
+    console.log('📌 模型: gemini-3-pro-image-preview');
+    console.log('📐 宽高比:', aspectRatio);
+    console.log('🎯 清晰度:', resolution);
+    console.log('🖼️  输入图片大小:', imageUrl.length, '字符');
+    if (userNote) console.log('💬 用户补充说明:', userNote);
 
-    // ========== 详细日志：超分请求 ==========
-    console.log('\n🔍 ========== 超分处理请求 ==========');
-    console.log('📌 模型: doubao-seedream-4-5-251128');
-    console.log('🔢 超分倍率:', scale + 'x');
-    console.log('📝 提示词长度:', prompt.length, '字符');
-    console.log('📝 完整提示词:\n', prompt);
+    // 系统保真提示词（确保内容一致性）
+    const systemFidelityPrompt = `严格保持输入图片的所有内容、构图、人物外观、场景布局完全一致。
+仅对图片进行细节优化和清晰度提升，不改变任何主体元素。
+Strictly preserve all content, composition, character appearance, and scene layout from the input image.
+Only enhance details and clarity without changing any subject elements.`;
 
-    const imagePreview = imageUrl.startsWith('data:')
-      ? `[Base64] ${imageUrl.substring(0, 100)}...`
-      : imageUrl;
-    console.log('🖼️  输入图片:', imagePreview);
+    // 组合完整提示词
+    const fullPrompt = systemFidelityPrompt + (userNote ? `\n\n用户补充说明：${userNote}` : '');
 
-    if (userNote) {
-      console.log('💬 用户补充说明:', userNote);
+    // 压缩参考图（减小请求体大小）
+    console.log('🔄 压缩输入图片...');
+    const { compressBase64Image } = await import('../utils/imageCompression');
+    const compressedImage = await compressBase64Image(imageUrl, {
+      maxWidth: 1024,
+      maxHeight: 1024,
+      quality: 0.8,
+      mimeType: 'image/jpeg'
+    });
+
+    // 处理 base64 图片（去掉前缀）
+    let base64Data = compressedImage;
+    if (compressedImage.startsWith('data:image/')) {
+      base64Data = compressedImage.split(',')[1];
     }
+
+    // 验证 base64 格式
+    if (!base64Data || base64Data.length < 100) {
+      throw new Error('无效的图片数据');
+    }
+
+    console.log('  ✅ 压缩后 Base64 大小:', base64Data.length, '字符');
+
+    // 构建 Gemini API 请求参数
+    const parts = [
+      { text: fullPrompt },
+      {
+        inline_data: {
+          mime_type: 'image/jpeg',
+          data: base64Data
+        }
+      }
+    ];
+
+    // 🔒 使用后端代理模式（令牌池）
+    console.log('🔒 使用后端代理模式（令牌池）');
+
+    const response = await fetch('/api/proxy/kegeai/image', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        model: 'gemini-3-pro-image-preview',
+        prompt: fullPrompt,
+        aspectRatio: aspectRatio,
+        contents: [{ parts: parts }],
+        generationConfig: {
+          responseModalities: ['TEXT', 'IMAGE'],
+          imageConfig: {
+            aspectRatio: aspectRatio,
+            imageSize: resolution
+          }
+        }
+      })
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error('❌ 后端代理错误:', errorText);
+      throw new Error(`后端代理错误: ${response.status} ${errorText}`);
+    }
+
+    const data = await response.json();
+    console.log('✅ API 响应成功');
+
+    // 从 Gemini 响应中提取图片（使用"搜索法"）
+    if (data.candidates && data.candidates[0] && data.candidates[0].content) {
+      const responseParts = data.candidates[0].content.parts;
+
+      // 遍历所有 parts，主动寻找包含图片数据的字段
+      for (let i = 0; i < responseParts.length; i++) {
+        const part = responseParts[i] as any;
+
+        // 方式1: 标准的 inlineData/inline_data 格式（兼容小驼峰和下划线）
+        const inlineData = part.inlineData || part.inline_data;
+        if (inlineData && inlineData.data) {
+          console.log(`✅ 找到图片 (inlineData, part[${i}])`);
+          const mimeType = inlineData.mimeType || inlineData.mime_type || 'image/png';
+          const result = `data:${mimeType};base64,${inlineData.data}`;
+          console.log('  📦 输出图片大小:', result.length, '字符');
+          console.log('========================================\n');
+          return result;
+        }
+
+        // 方式2: 直接的 data 字段（必须是长字符串且有对应的 mimeType）
+        const mimeType = part.mimeType || part.mime_type;
+        if (part.data && typeof part.data === 'string' && part.data.length > 100 && mimeType) {
+          console.log(`✅ 找到图片 (data + mimeType, part[${i}])`);
+          const result = `data:${mimeType};base64,${part.data}`;
+          console.log('  📦 输出图片大小:', result.length, '字符');
+          console.log('========================================\n');
+          return result;
+        }
+      }
+
+      // 检查顶层的 generatedImage 字段（兼容小驼峰和下划线）
+      const candidate = data.candidates[0] as any;
+      const generatedImage = candidate.generatedImage || candidate.generated_image;
+      if (generatedImage && generatedImage.data) {
+        console.log('✅ 找到图片 (generatedImage)');
+        const mimeType = generatedImage.mimeType || generatedImage.mime_type || 'image/png';
+        const result = `data:${mimeType};base64,${generatedImage.data}`;
+        console.log('  📦 输出图片大小:', result.length, '字符');
+        console.log('========================================\n');
+        return result;
+      }
+    }
+
+    console.error('❌ 响应中未找到图片数据');
+    console.error('完整响应结构:', JSON.stringify(data, null, 2));
     console.log('========================================\n');
-    // ========================================
+    throw new Error('响应中未找到图片数据');
 
-    // 直接调用 generateImage 函数（和人物节点使用同样的代码路径）
-    const result = await generateImage(
-      prompt,
-      '1:1', // 保持原比例
-      'doubao-seedream-4-5-251128',
-      [imageUrl] // 将参考图作为数组传递
-    );
-
-    return result;
   } catch (error) {
-    safeError('[超分] 图片超分失败:', error);
-    return null;
+    console.error('❌ [清晰度提升] 异常:', error);
+    console.error('[清晰度提升] 详细错误信息:', error);
+    console.log('========================================\n');
+    throw error;
   }
 };
 
@@ -700,9 +865,57 @@ export const uploadImage = async (
       throw new Error('无效的图片格式，必须是Base64或HTTPS URL');
     }
 
+    // 📦 智能压缩：确保图片小于1MB
+    let compressedImage = imageUrl;
+    const originalSize = Math.round(imageUrl.length * 0.75 / 1024); // Base64转字节大约0.75倍
+    console.log(`📦 [图片压缩] 原始大小: ${originalSize} KB`);
+
+    // 目标：1MB = 1024KB，Base64约为 1365KB (1024/0.75)
+    const targetBase64Size = 1365 * 1024; // 字符数
+
+    if (imageUrl.length > targetBase64Size) {
+      console.log('🔄 [图片压缩] 图片过大，开始智能压缩...');
+
+      // 迭代压缩策略
+      let quality = 0.85;
+      let maxSize = 2048;
+      let attempts = 0;
+      const maxAttempts = 5;
+
+      while (compressedImage.length > targetBase64Size && attempts < maxAttempts) {
+        attempts++;
+        console.log(`🔄 [图片压缩] 第 ${attempts} 次压缩 (质量=${quality}, 尺寸=${maxSize})`);
+
+        compressedImage = await compressBase64Image(imageUrl, {
+          maxWidth: maxSize,
+          maxHeight: maxSize,
+          quality: quality,
+          mimeType: 'image/jpeg'
+        });
+
+        const currentSize = Math.round(compressedImage.length * 0.75 / 1024);
+        console.log(`📦 [图片压缩] 当前大小: ${currentSize} KB`);
+
+        // 调整压缩参数
+        if (compressedImage.length > targetBase64Size) {
+          quality -= 0.1;
+          if (quality < 0.5) {
+            maxSize = Math.floor(maxSize * 0.8);
+            quality = 0.7;
+          }
+        }
+      }
+
+      const finalSize = Math.round(compressedImage.length * 0.75 / 1024);
+      const ratio = Math.round((finalSize / originalSize) * 100);
+      console.log(`✅ [图片压缩] 压缩完成: ${originalSize}KB → ${finalSize}KB (${ratio}%)`);
+    } else {
+      console.log('✅ [图片压缩] 图片大小合适，无需压缩');
+    }
+
     // 将Base64转换为Blob
-    const base64Data = imageUrl.split(',')[1];
-    const mimeType = imageUrl.split(';')[0].split(':')[1];
+    const base64Data = compressedImage.split(',')[1];
+    const mimeType = compressedImage.split(';')[0].split(':')[1];
     const byteCharacters = atob(base64Data);
     const byteNumbers = new Array(byteCharacters.length);
     for (let i = 0; i < byteCharacters.length; i++) {
@@ -714,10 +927,10 @@ export const uploadImage = async (
     // 创建FormData
     const formData = new FormData();
     const filename = `image_${Date.now()}_${Math.random().toString(36).substr(2, 9)}.png`;
-    formData.append('image', blob, filename); // 改为 'image'
+    formData.append('image', blob, filename); // 🔧 修复：字段名改为 'image'（3003上传服务器期望的字段名）
 
     // 上传到腾讯云服务器
-    const uploadUrl = 'https://juxian12345.cn/api/upload/image'; // 完整路径
+    const uploadUrl = 'https://juxian12345.cn/api/upload/image'; // 🔧 修复：正确的上传端点（3003端口multipart上传）
 
     const xhr = new XMLHttpRequest();
 
@@ -734,16 +947,24 @@ export const uploadImage = async (
         if (xhr.status === 200) {
           try {
             const response = JSON.parse(xhr.responseText);
-            // 服务器返回格式: { success: true, data: { url: 'https://...' } }
-            if (response.success && response.data?.url) {
+            console.log('✅ 上传成功，服务器响应:', response);
+
+            // 🔧 修复：后端返回格式是 { message, url, filename, size }
+            if (response.url) {
+              resolve(response.url);
+            } else if (response.success && response.data?.url) {
+              // 兼容旧格式
               resolve(response.data.url);
             } else {
-              reject(new Error(response.message || '上传失败'));
+              console.error('❌ 上传响应格式错误:', response);
+              reject(new Error(response.message || response.error || '上传失败'));
             }
           } catch (err) {
+            console.error('❌ 上传响应解析失败:', xhr.responseText);
             reject(new Error('上传响应解析失败'));
           }
         } else {
+          console.error(`❌ 上传失败，HTTP状态码: ${xhr.status}`);
           reject(new Error(`上传失败: ${xhr.status}`));
         }
       };
@@ -909,7 +1130,8 @@ export const generateVideo = async (
   prompt: string,
   aspectRatio: string = "16:9",
   model: ModelName = 'veo-3.1-fast-generate-preview',
-  lastFrameImageUrl?: string // 首尾帧模式：尾帧URL（可选）
+  lastFrameImageUrl?: string, // 首尾帧模式：尾帧URL（可选）
+  duration: number = 5 // 视频时长（秒），默认5秒
 ) => {
   try {
     // 调试日志：检查传入的参数
@@ -938,7 +1160,6 @@ export const generateVideo = async (
     console.log('📐 画幅比例:', aspectRatio);
     console.log('⏱️  分辨率: 1080p, 时长: 6秒');
     console.log('📝 提示词长度:', finalPrompt.length, '字符');
-    console.log('📝 完整提示词:\n', finalPrompt);
 
     if (isFrameSequence) {
       console.log(`🎞️  序列帧模式: ${imageCount} 张图片`);
@@ -975,7 +1196,7 @@ export const generateVideo = async (
       lastFrameImageUrl: isFirstLastFrame ? lastFrameImageUrl : undefined, // 尾帧图片
       aspectRatio,
       resolution: '1080p', // MiniMax 支持 768P/1080P，其他模型也支持1080p
-      duration: 6 // MiniMax 支持 6s 或 10s，其他模型也支持6s
+      duration // 视频时长（秒）
     });
 
     console.log('✅ 视频生成成功');
@@ -983,5 +1204,67 @@ export const generateVideo = async (
   } catch (error) {
     console.error('❌ 视频生成失败:', error);
     return null;
+  }
+};
+
+/**
+ * v3.7.0 使用 Volcano doubao-seedream-4-5-251128 进行图片超分
+ * 通过图生图方式提升清晰度，支持2K/4K分辨率
+ * @param imageUrl - 输入图片的URL或Base64
+ * @param resolution - 分辨率档位 (2K/4K)
+ * @param aspectRatio - 宽高比 (16:9/9:16/1:1/4:3)
+ * @param userNote - 用户补充说明
+ */
+export const upscaleImageWithVolcano = async (
+  imageUrl: string,
+  resolution: string = '2K',
+  aspectRatio: string = '16:9',
+  userNote: string = ""
+): Promise<string | null> => {
+  try {
+    console.log('\n🔍 ========== Volcano 图片超分处理 ==========');
+    console.log('📌 模型: doubao-seedream-4-5-251128');
+    console.log('📐 宽高比:', aspectRatio);
+    console.log('🎯 分辨率:', resolution);
+    console.log('🖼️  输入图片大小:', imageUrl.length, '字符');
+    if (userNote) console.log('💬 用户补充说明:', userNote);
+
+    // 系统保真提示词（确保内容一致性）
+    const systemFidelityPrompt = `严格保持输入图片的所有内容、构图、人物外观、场景布局完全一致。
+仅对图片进行细节优化和清晰度提升，不改变任何主体元素。
+Strictly preserve all content, composition, character appearance, and scene layout from the input image.
+Only enhance details and clarity without changing any subject elements.`;
+
+    // 组合完整提示词
+    const fullPrompt = systemFidelityPrompt + (userNote ? `\n\n用户补充说明：${userNote}` : '');
+
+    // 使用 Volcano 引擎的图生图功能
+    const { VolcanoEngine } = await import('./engines/volcanoEngine');
+    const volcanoEngine = new VolcanoEngine();
+
+    console.log('🔄 调用 Volcano 引擎进行超分...');
+    const result = await volcanoEngine.generateImage(
+      {
+        prompt: fullPrompt,
+        aspectRatio: aspectRatio,
+        referenceImages: [imageUrl] // 使用参考图进行图生图
+      },
+      'doubao-seedream-4-5-251128'
+    );
+
+    if (result) {
+      console.log('✅ Volcano 超分成功');
+      console.log('========================================\n');
+      return result;
+    } else {
+      console.error('❌ Volcano 超分失败：未返回结果');
+      console.log('========================================\n');
+      return null;
+    }
+  } catch (error) {
+    console.error('❌ [Volcano 超分] 异常:', error);
+    console.error('[Volcano 超分] 详细错误信息:', error);
+    console.log('========================================\n');
+    throw error;
   }
 };

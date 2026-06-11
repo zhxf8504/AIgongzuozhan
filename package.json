@@ -1,5 +1,5 @@
 {
-  "name": "炫彩智星ai短剧工作站",
+  "name": "微影物语ai短剧工作站",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -10,15 +10,24 @@
   },
   "dependencies": {
     "@google/genai": "^1.34.0",
+    "@react-three/drei": "^9.122.0",
+    "@react-three/fiber": "^8.18.0",
+    "axios": "^1.13.6",
     "cors": "^2.8.5",
     "express": "^5.2.1",
-    "lucide-react": "^0.562.0",
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.378.0",
     "multer": "^2.0.2",
-    "react": "^19.2.3",
-    "react-dom": "^19.2.3"
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "three": "^0.160.0"
   },
   "devDependencies": {
+    "@types/jszip": "^3.4.0",
     "@types/node": "^22.14.0",
+    "@types/react": "^18.3.28",
+    "@types/react-dom": "^18.3.7",
+    "@types/three": "^0.160.0",
     "@vitejs/plugin-react": "^5.0.0",
     "typescript": "~5.8.2",
     "vite": "^6.2.0"

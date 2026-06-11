@@ -96,6 +96,9 @@ export class PointsController {
         return res.status(400).json({ error: 'Invalid amount' });
       }
 
+      // 记录API日志中的消耗点数（用于成本追溯）
+      (req as any)._apiLog = { creditsCharged: amount, requestBody: req.body };
+
       // 检查余额并消耗点数
       const record = await PointsModel.consumePoints(
         req.user.userId,
@@ -115,6 +118,48 @@ export class PointsController {
         return res.status(402).json({ error: 'Insufficient points balance' });
       }
       console.error('Consume points error:', error);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+  }
+
+  /**
+   * 退回点数（生成失败时补偿）
+   * POST /api/points/refund
+   */
+  static async refund(req: AuthRequest, res: Response) {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: 'Authentication required' });
+      }
+
+      if (!req.user.userId || req.user.userId <= 0) {
+        return res.status(401).json({
+          error: 'Invalid user session. Please log out and log in again.',
+          code: 'INVALID_USER_ID'
+        });
+      }
+
+      const { amount, description, relatedId } = req.body;
+
+      if (!amount || amount <= 0) {
+        return res.status(400).json({ error: 'Invalid amount' });
+      }
+
+      const record = await PointsModel.refundPoints(
+        req.user.userId,
+        amount,
+        description,
+        relatedId
+      );
+
+      return res.status(200).json({
+        message: 'Points refunded successfully',
+        refunded: amount,
+        balanceAfter: record.balance_after,
+        recordId: record.id,
+      });
+    } catch (error: any) {
+      console.error('Refund points error:', error);
       return res.status(500).json({ error: 'Internal server error' });
     }
   }

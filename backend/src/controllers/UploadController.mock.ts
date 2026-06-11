@@ -1,6 +1,6 @@
 /**
  * Mock上传控制器
- * 不需要真实的阿里云OSS，返回模拟的URL
+ * 不需要真实的腾讯云COS，返回模拟的URL
  */
 import { Response } from 'express';
 import { AuthRequest } from '../middlewares/auth';

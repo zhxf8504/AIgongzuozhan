@@ -1,0 +1,168 @@
+{
+  "1": {
+    "inputs": {
+      "prompt": "中景：梦梦@图片2 手臂伸直递出发光手机壳与“VIP升级”充值包，笑容甜到不真实，眼睛弯成月牙；{梦梦}说：\"没错，亲！画面可以崩，功能可以砍，但我们 2.0 的品牌面子，必须是全网最亮的！\"（0秒-7秒）。\n片段 3\n中近景：老梦@图片1 情绪崩溃顶点，嘴巴大张，一口血喷出成弧线，红色高光在侧光下发亮；动作进入慢放质感，血点溅在屏幕表面，与右下角“Seedance 2.0”超清水印并置更显讽刺（7秒-9秒）。\n中景：老梦身体后仰，踉跄倒下画面下方，手从眼镜上滑落，屏幕蓝光仍照着他失神的脸；西丹斯2.0@图片3 站在一旁不紧不慢抬手捏住领带结，手指抚平褶皱，微笑逐渐标准化（9秒-11秒）。\n特写：西丹斯2.0@图片3 面部特写，85mm质感的浅景深，3200K暖补光勾出微笑弧度，眼神冷；{西丹斯 2.0}说：\"Seedance 2.0，我们不生产视频，我们只是你钱包的粉碎机。\"画面在微笑上定格0.5秒（11秒-15秒）。",
+      "resolution": "480p",
+      "duration": "4,5,6,7,8,9,10,11,12,13,14,15",
+      "generateAudio": true,
+      "ratio": "16:9,9:16,4:3,",
+      "skip_error": false,
+      "seed": 1452709744,
+      "real_person_mode": true,
+      "conversion_slots": "all",
+      "image1": [
+        "2",
+        0
+      ],
+      "image2": [
+        "9",
+        0
+      ],
+      "image3": [
+        "8",
+        0
+      ],
+      "image4": [
+        "10",
+        0
+      ],
+      "image5": [
+        "11",
+        0
+      ],
+      "image6": [
+        "14",
+        0
+      ],
+      "image7": [
+        "15",
+        0
+      ],
+      "image8": [
+        "13",
+        0
+      ],
+      "image9": [
+        "12",
+        0
+      ],
+      "video1": [
+        "3",
+        0
+      ]
+    },
+    "class_type": "RH_RhartVideoSparkvideo20FastMultimodalVideo",
+    "_meta": {
+      "title": "RH Seedance2.0-Fast/全能参考视频"
+    }
+  },
+  "2": {
+    "inputs": {
+      "image": "770adf7f2eea255b459573270a7ac39fc88f0c4053074f9716cb7c95300215bc.jfif"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "3": {
+    "inputs": {
+      "file": "19b6bccfb0e2dc7c41e66cae7b9b42aac3d21713e2592173ae56229c681b718b.mp4",
+      "keep_audio": null,
+      "trim_time": "",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "加载视频"
+    }
+  },
+  "4": {
+    "inputs": {
+      "filename_prefix": "video/ComfyUI",
+      "format": "auto",
+      "codec": "auto",
+      "fw_video_preview": "",
+      "video": [
+        "1",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "💾 Save Video"
+    }
+  },
+  "8": {
+    "inputs": {
+      "image": "c911519e3da3641583691b894ecf0c8dfad2e7f919bdad9c91ac7a127af813fc.jfif"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "9": {
+    "inputs": {
+      "image": "4f757aea97b12359e91b525f28fafe56221207d99f97f6d3ae9bbb8af28b2457.jfif"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "10": {
+    "inputs": {
+      "image": "fddc4f561ff6c89460a0be32300e0db65ad8043111870eab4a30162aa9bf1718.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "11": {
+    "inputs": {
+      "image": "770adf7f2eea255b459573270a7ac39fc88f0c4053074f9716cb7c95300215bc.jfif"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "12": {
+    "inputs": {
+      "image": "770adf7f2eea255b459573270a7ac39fc88f0c4053074f9716cb7c95300215bc.jfif"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "13": {
+    "inputs": {
+      "image": "770adf7f2eea255b459573270a7ac39fc88f0c4053074f9716cb7c95300215bc.jfif"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "14": {
+    "inputs": {
+      "image": "770adf7f2eea255b459573270a7ac39fc88f0c4053074f9716cb7c95300215bc.jfif"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  },
+  "15": {
+    "inputs": {
+      "image": "770adf7f2eea255b459573270a7ac39fc88f0c4053074f9716cb7c95300215bc.jfif"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "加载图像"
+    }
+  }
+}

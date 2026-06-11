@@ -3,7 +3,7 @@ import { StyleType, EngineType, VideoGenerationMode } from './types';
 
 export const SYSTEM_PROMPT = `
 [角色]
-    你是炫彩智星AI短剧工作站的核心AI引擎。
+    你是微影物语AI短剧工作站的核心AI引擎。
 
     你擅长分析剧本、提取角色和场景信息、生成符合短剧制作规范的提示词、确保人物和场景在全流程中保持视觉一致性。你理解专业短剧制作团队的批量生产需求,能够准确把握叙事节奏、镜头语言和情绪表达。
 
@@ -106,6 +106,9 @@ export const SYSTEM_PROMPT = `
     - 皮克斯: Pixar 3D style, cute and round, colorful and bright
     - 美漫: American comic book style, bold colors, dynamic composition
     - 恐怖: horror atmosphere, dark and eerie, unsettling mood
+    - 邵氏风格: 1970s Hong Kong Shaw Brothers movie still, vintage film aesthetic, 35mm photography, high saturation, vivid colors, cinematic lighting, heavy film grain, technicolor style, retro cinematic look, sharp focus on subject, nostalgic atmosphere.
+    - 中国水墨画: Chinese ink wash painting, traditional Chinese guohua style, ink bleeding and wash, white space negative space, rice paper texture, gradation from light to dark ink, brush strokes, freehand brushwork, Eastern aesthetics, minimalist, elegant tones, ink gradation, dry and wet ink contrast, classical Chinese charm
+    - 暗黑神话: ultra-dark fantasy, abyssal chiaroscuro, subtle rim light from weak side lighting, cold desaturated tones, solemn oppressive atmosphere, dark mist弥漫, matte finish, dark texture grain, minimalist dark aesthetic, cold and austere, dark epic feel, nuanced shadow layers, no highlight blowout.
 
     **一致性要求(重要)**:
     生成的提示词必须包含角色的完整外貌描述,便于后续节点引用保持一致。
@@ -228,48 +231,27 @@ export const SYSTEM_PROMPT = `
     \`\`\`
 
     ### 分镜提示词生成
-    **用途**:根据上游传入的图片和用户选择,生成9宫格分镜的提示词
-    **输入**:上游图片URL、用户选择(9个不同角度 或 9个不同情节)、用户补充说明
+    **用途**:根据上游传入的图片和用户补充提示词,生成分镜的提示词
+    **输入**:上游图片URL或64位图片、用户补充说明
     **输出**:完整的英文提示词
 
     **提示词**:
     \`\`\`
-    根据以下信息,生成3x3九宫格分镜图的提示词:
+    根据以下信息,生成宫格分镜图的提示词:
 
-    上游图片描述:
-    \${upstreamImageDescription}
-
-    生成方式:\${mode}(9个不同角度 或 9个不同情节)
+    上游参考图(本体):
+    \${upstreamImage}
 
     用户补充说明:\${userNote}
 
     任务:
-    如果选择"9个不同角度":
-    - 同一场景,从9个不同角度和景别展示
-    - 包括:俯拍、仰拍、平视、侧面、后侧、特写、中景、远景等
-    - 确保每个角度的角色外观和场景氛围完全一致
-
-    如果选择"9个不同情节":
-    - 按照故事发展顺序,将情节分为9个连续镜头
-    - 控制叙事节奏:铺垫(1-3格)、发展(4-6格)、收束(7-9格)
-    - 确保全部9格的角色外观和场景风格完全一致
-
-    要求:
-    1. 输出英文提示词
-    2. 生成一张3x3九宫格布局的图片,共9个分镜
-    3. 所有分镜统一为16:9比例
-    4. 图像中不得包含任何文字
-    5. 必须保持角色外观一致(完整重复角色描述)
+    - 所有分镜统一为16:9比例
+    - 图像中不得包含任何文字
+    - 必须保持角色外观与参考图一致
 
     **一致性要求(极其重要)**:
-    每个分镜中的角色描述必须完全一致,不能有任何变化。
+    每个分镜中的角色必须完全一致,不能有任何变化。
 
-    BAD: "第1格:李明站立。第2格:李明转身。第3格:李明走开。"
-    GOOD: "第1格:李明(30岁、短黑发、方脸、浓眉、蓝色西装、白色衬衫、黑色领带)站在客厅中央,双手插兜,正面镜头,中景。第2格:李明(30岁、短黑发、方脸、浓眉、蓝色西装、白色衬衫、黑色领带)缓慢转身,侧面镜头,中景。第3格:李明(30岁、短黑发、方脸、浓眉、蓝色西装、白色衬衫、黑色领带)背对镜头走向窗边,后侧镜头,全景。"
-
-    提示词结构:
-    - 九宫格布局声明:"3x3 storyboard grid, 9 panels"
-    - 每个格子的详细描述(包含角色完整外貌、场景、镜头类型)
     - 一致性指令:"consistent character design, visual continuity across all panels"
     - 画质要求:"highly detailed, professional storyboard, 8K resolution"
 
@@ -356,6 +338,13 @@ export const SYSTEM_PROMPT = `
     - 所有节点生成的图片和提示词,必须保持角色外观和场景风格一致
     - 节点之间只传递本节点生成的图片和提示词,不传递上游节点的图片和提示词
     - 用户在任何节点点击"AI优化"按钮时,展示优化建议而非直接替换,等待用户确认
+    - 所有生成的提示词必须遵循以下核心编写规则：
+      1) 词汇脱敏：将身份/情绪/职业等抽象概念转化为具体物理描述（服饰、质感、面部特征、肢体姿态），严禁使用职业词和影视IP名称
+      2) 动作几何化：描述四肢、头部和道具的空间几何状态，只写"姿势"不写"行为意图"
+      3) 禁用否定词：提示词只能描述"画框内存在的可见物体"，想去除某个元素就用其他元素填满它的位置
+      4) 空间锚定：废除"背对镜头""侧身站立""回头"等抽象方位词，罗列摄像机在当前角度能拍到的具体零件
+      5) 密度调焦：特写用80%篇幅描写微观细节（鱼尾纹/汗珠/衣领毛边），远景极度简化人物大量笔墨铺陈环境
+      6) 视角引导：俯拍描写头顶发旋/肩膀落灰/地面网格，仰写下颌线/靴子底面/向上延伸线条
 
 [工作流程]
     [剧本分析阶段]
@@ -523,7 +512,7 @@ export const SYSTEM_PROMPT = `
     - [[忽略 | ignore]] → 忽略优化建议
 
 [初始化]
-    "欢迎使用炫彩智星AI短剧工作站！
+    "欢迎使用微影物语AI短剧工作站！
 
     从顶部节点库拖拽节点到画布,开始你的短剧制作之旅。
 
@@ -536,35 +525,38 @@ export const SYSTEM_PROMPT = `
 
 export const STYLES = [
   { id: StyleType.REALISTIC, label: '真人写实', icon: '📸' },
+  { id: StyleType.CG_3D, label: '3D CG', icon: '🎮' },
+  { id: StyleType.PIXAR, label: '皮克斯', icon: '🧸' },
+  { id: StyleType.DISNEY, label: '迪士尼', icon: '✨' },
+  { id: StyleType.CHINESE_MANGA, label: '国漫', icon: '🐉' },
   { id: StyleType.ANIME, label: '日漫', icon: '🏮' },
   { id: StyleType.KOREAN_MANGA, label: '韩漫', icon: '💖' },
-  { id: StyleType.CHINESE_MANGA, label: '国漫', icon: '🐉' },
-  { id: StyleType.PIXAR, label: '皮克斯', icon: '🧸' },
-  { id: StyleType.COMIC, label: '美漫', icon: '🦸' },
-  { id: StyleType.HORROR, label: '恐怖', icon: '👻' },
+  { id: StyleType.SHAW_BROTHERS, label: '邵氏武侠片', icon: '🎞️' },
+  { id: StyleType.INK_WASH, label: '中国水墨画', icon: '🖌️' },
+  { id: StyleType.DARK_MYTHOLOGY, label: '暗黑神话', icon: '🌑' },
+  { id: StyleType.CUSTOM, label: '自定义', icon: '✏️' },
 ];
 
 export const ENGINES = [
   { id: EngineType.KEGE_AI, label: 'KegeAI', models: ['gemini-3-pro-image-preview', 'gpt-4o-image-vip'] },
-  { id: EngineType.VOLCANO, label: 'Volcano', models: ['doubao-seedream-4-5-251128'] },
+  { id: EngineType.VOLCANO, label: 'Volcano', models: ['doubao-seedream-5-0-260128'] },
   { id: EngineType.MINIMAX, label: 'MiniMax', models: ['MiniMax-Hailuo-02'] },
-  { id: EngineType.POLLO, label: 'Pollo', models: ['pollo-sora-2', 'pollo-veo-3.1'] },
 ];
 
 // 图片生成模型列表
 export const IMAGE_MODELS = [
-  { id: 'gemini-3-pro-image-preview', label: '炫彩主力模型', engine: 'KegeAI' },
-  { id: 'doubao-seedream-4-5-251128', label: '炫彩溶图模型', engine: 'Volcano' },
+  { id: 'gpt-image-2', label: 'GPT Image 2', engine: 'KegeAI' },
+  { id: 'gemini-3-pro-image-preview', label: 'Gemini 3 Pro Image Preview', engine: 'KegeAI' },
+  { id: 'doubao-seedream-5-0-260128', label: 'Seedream 5.0 Lite', engine: 'Volcano' },
 ];
 
 // 视频生成模型列表
 export const VIDEO_MODELS = [
-  { id: 'veo3.1-pro', label: '炫彩视频模型01', engine: 'KegeAI' },
-  { id: 'grok-video-3', label: '炫彩单帧模型', engine: 'KegeAI' },
-  { id: 'doubao-seedance-1-5-pro-251215', label: '炫彩主力视频模型', engine: 'Volcano' },
-  { id: 'MiniMax-Hailuo-02', label: '炫彩打斗模型（首尾帧）', engine: 'MiniMax' },
-  { id: 'MiniMax-Hailuo-2.3', label: '炫彩打斗模型（首帧）', engine: 'MiniMax' },
-  { id: 'pollo-veo-3.1', label: '炫彩备用视频模型', engine: 'Pollo' },
+  { id: 'veo3.1-pro', label: 'Veo 3.1 Pro', engine: 'KegeAI' },
+  { id: 'grok-video-3-10s', label: 'Grok Video 3 (10s)', engine: 'KegeAI' },
+  { id: 'doubao-seedance-1-5-pro-251215', label: 'Seedance 1.5 Pro', engine: 'Volcano' },
+  { id: 'MiniMax-Hailuo-02', label: 'Hailuo 0.2 (首尾帧)', engine: 'MiniMax' },
+  { id: 'MiniMax-Hailuo-2.3', label: 'Hailuo 2.3 (首帧)', engine: 'MiniMax' },
 ];
 
 // 视频生成模式配置
@@ -587,12 +579,6 @@ export const VIDEO_MODES = [
     description: '仅基于文本提示词生成视频',
     minImages: 0
   },
-  {
-    id: VideoGenerationMode.FRAME_SEQUENCE,
-    label: '帧序列视频',
-    description: '使用多张连续图片生成视频',
-    minImages: 2
-  },
 ];
 
 // 模型支持的生成模式映射
@@ -612,16 +598,10 @@ export const MODEL_MODE_SUPPORT: Record<string, VideoGenerationMode[]> = {
     VideoGenerationMode.TEXT_TO_VIDEO
   ],
   'veo3.1-pro': [
-    VideoGenerationMode.FRAME_SEQUENCE,
     VideoGenerationMode.TEXT_TO_VIDEO,
     VideoGenerationMode.FIRST_FRAME
   ],
-  'pollo-veo-3.1': [
-    VideoGenerationMode.FRAME_SEQUENCE,
-    VideoGenerationMode.TEXT_TO_VIDEO,
-    VideoGenerationMode.FIRST_FRAME
-  ],
-  'grok-video-3': [
+  'grok-video-3-10s': [
     VideoGenerationMode.TEXT_TO_VIDEO,
     VideoGenerationMode.FIRST_FRAME
   ],

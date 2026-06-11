@@ -41,18 +41,28 @@ export class PointsModel {
     try {
       await client.query('BEGIN');
 
-      // 更新余额
+      // 更新余额：只有 recharge 类型才计入 total_recharged
+      // 如果 user_points 记录不存在，先创建（UPSERT）
       const balanceResult = await client.query(
-        `UPDATE user_points
-         SET balance = balance + $1,
-             total_recharged = total_recharged + $1,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE user_id = $2
+        `WITH upsert AS (
+           UPDATE user_points
+           SET balance = balance + $1,
+               total_recharged = total_recharged + CASE WHEN $2 = 'recharge' THEN $1 ELSE 0 END,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE user_id = $3
+           RETURNING balance
+         )
+         INSERT INTO user_points (user_id, balance, total_recharged, total_consumed, updated_at)
+         SELECT $3, $1, CASE WHEN $2 = 'recharge' THEN $1 ELSE 0 END, 0, CURRENT_TIMESTAMP
+         WHERE NOT EXISTS (SELECT 1 FROM upsert)
          RETURNING balance`,
-        [amount, userId]
+        [amount, type, userId]
       );
 
-      const newBalance = balanceResult.rows[0].balance;
+      const newBalance = balanceResult.rows[0]?.balance;
+      if (newBalance === undefined) {
+        throw new Error('Failed to update user points: no rows affected');
+      }
 
       // 记录流水
       const recordResult = await client.query(
@@ -109,6 +119,55 @@ export class PointsModel {
          VALUES ($1, 'consume', $2, $3, $4, $5)
          RETURNING *`,
         [userId, -amount, newBalance, description, relatedId]
+      );
+
+      await client.query('COMMIT');
+      return recordResult.rows[0];
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * 退回点数（生成失败时补偿）
+   * 使用事务确保一致性
+   */
+  static async refundPoints(
+    userId: number,
+    amount: number,
+    description?: string,
+    relatedId?: string
+  ): Promise<PointsRecord> {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      // 退款时 total_consumed 只能减少到0，不能变成负数
+      // balance 增加量受 total_consumed 限制，防止 balance 虚高
+      const balanceResult = await client.query(
+        `UPDATE user_points
+         SET balance = balance + LEAST($1, total_consumed),
+             total_consumed = GREATEST(0, total_consumed - LEAST($1, total_consumed)),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = $2
+         RETURNING balance`,
+        [amount, userId]
+      );
+
+      if (balanceResult.rows.length === 0) {
+        throw new Error('User points account not found');
+      }
+
+      const newBalance = balanceResult.rows[0].balance;
+
+      const recordResult = await client.query(
+        `INSERT INTO points_records (user_id, type, amount, balance_after, description, related_id)
+         VALUES ($1, 'refund', $2, $3, $4, $5)
+         RETURNING *`,
+        [userId, amount, newBalance, description, relatedId]
       );
 
       await client.query('COMMIT');

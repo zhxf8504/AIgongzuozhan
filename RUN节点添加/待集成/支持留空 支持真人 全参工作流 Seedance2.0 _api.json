@@ -1,0 +1,287 @@
+{
+  "1": {
+    "inputs": {
+      "prompt": "一起跳舞",
+      "resolution": "480p",
+      "duration": "4",
+      "generateAudio": true,
+      "ratio": "adaptive",
+      "skip_error": false,
+      "seed": 354337632092897,
+      "real_person_mode": true,
+      "conversion_slots": "all",
+      "image1": [
+        "36",
+        0
+      ],
+      "image2": [
+        "37",
+        0
+      ],
+      "image3": [
+        "38",
+        0
+      ],
+      "image4": [
+        "39",
+        0
+      ],
+      "image5": [
+        "40",
+        0
+      ],
+      "image6": [
+        "41",
+        0
+      ],
+      "image7": [
+        "42",
+        0
+      ],
+      "image8": [
+        "43",
+        0
+      ],
+      "image9": [
+        "44",
+        0
+      ],
+      "video1": [
+        "54",
+        0
+      ],
+      "video2": [
+        "55",
+        0
+      ],
+      "video3": [
+        "56",
+        0
+      ],
+      "audio1": [
+        "57",
+        0
+      ],
+      "audio2": [
+        "58",
+        0
+      ],
+      "audio3": [
+        "59",
+        0
+      ]
+    },
+    "class_type": "RH_RhartVideoSparkvideo20MultimodalVideo",
+    "_meta": {
+      "title": "RH Seedance2.0 Multimodal Video"
+    }
+  },
+  "28": {
+    "inputs": {
+      "filename_prefix": "video/ComfyUI",
+      "format": "auto",
+      "codec": "auto",
+      "fw_video_preview": "",
+      "video": [
+        "1",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "💾 Save Video"
+    }
+  },
+  "33": {
+    "inputs": {
+      "preview": "",
+      "source": [
+        "1",
+        1
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "Preview as Text"
+    }
+  },
+  "35": {
+    "inputs": {
+      "preview": "",
+      "source": [
+        "1",
+        2
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "Preview as Text"
+    }
+  },
+  "36": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "37": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "38": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "39": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "40": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "41": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "42": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "43": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "44": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "52": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0"
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "Load Video"
+    }
+  },
+  "53": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0"
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "Load Video"
+    }
+  },
+  "54": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0"
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "Load Video"
+    }
+  },
+  "55": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0"
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "Load Video"
+    }
+  },
+  "56": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0"
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "Load Video"
+    }
+  },
+  "57": {
+    "inputs": {
+      "audio": "None",
+      "audioUI": ""
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "Load Audio"
+    }
+  },
+  "58": {
+    "inputs": {
+      "audio": "None",
+      "audioUI": ""
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "Load Audio"
+    }
+  },
+  "59": {
+    "inputs": {
+      "audio": "None",
+      "audioUI": ""
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "Load Audio"
+    }
+  }
+}

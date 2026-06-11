@@ -26,7 +26,7 @@ CREATE INDEX idx_users_status ON users(status);
 CREATE TABLE IF NOT EXISTS points_records (
   id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  type VARCHAR(20) NOT NULL CHECK (type IN ('recharge', 'consume', 'bonus', 'adjust')),
+  type VARCHAR(20) NOT NULL CHECK (type IN ('recharge', 'consume', 'bonus', 'adjust', 'refund')),
   amount INTEGER NOT NULL, -- 正数为增加，负数为减少
   balance_after INTEGER NOT NULL, -- 操作后的余额
   description TEXT,
@@ -192,6 +192,27 @@ CREATE TRIGGER update_workflows_updated_at BEFORE UPDATE ON workflows
 
 CREATE TRIGGER update_prompt_templates_updated_at BEFORE UPDATE ON prompt_templates
   FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+-- ===========================================
+-- 10. 站内消息表
+-- ===========================================
+CREATE TABLE IF NOT EXISTS messages (
+  id SERIAL PRIMARY KEY,
+  sender_id INTEGER REFERENCES users(id) ON DELETE SET NULL, -- NULL 表示系统消息
+  target_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, -- NULL 表示发送给所有用户
+  title VARCHAR(255) NOT NULL,
+  content TEXT NOT NULL,
+  type VARCHAR(50) DEFAULT 'announcement', -- announcement, notification, system
+  is_read BOOLEAN DEFAULT FALSE,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  read_at TIMESTAMP,
+  expires_at TIMESTAMP
+);
+
+CREATE INDEX idx_messages_target_user ON messages(target_user_id);
+CREATE INDEX idx_messages_created_at ON messages(created_at DESC);
+CREATE INDEX idx_messages_is_read ON messages(is_read);
+CREATE INDEX idx_messages_type ON messages(type);
 
 -- ===========================================
 -- 完成

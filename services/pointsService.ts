@@ -42,6 +42,19 @@ export interface ConsumePointsResponse {
   recordId: number;
 }
 
+export interface RefundPointsData {
+  amount: number;
+  description?: string;
+  relatedId?: string;
+}
+
+export interface RefundPointsResponse {
+  message: string;
+  refunded: number;
+  balanceAfter: number;
+  recordId: number;
+}
+
 /**
  * 获取点数余额
  */
@@ -112,6 +125,25 @@ export async function consumePoints(data: ConsumePointsData): Promise<ConsumePoi
   }
 
   return await request<ConsumePointsResponse>('/api/points/consume', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
+/**
+ * 退回点数（生成失败时补偿）
+ */
+export async function refundPoints(data: RefundPointsData): Promise<RefundPointsResponse> {
+  if (DEV_MODE_SKIP_BACKEND) {
+    return {
+      message: '点数退回成功（开发模式）',
+      refunded: data.amount,
+      balanceAfter: 999999 + data.amount,
+      recordId: Math.floor(Math.random() * 10000)
+    };
+  }
+
+  return await request<RefundPointsResponse>('/api/points/refund', {
     method: 'POST',
     body: JSON.stringify(data),
   });

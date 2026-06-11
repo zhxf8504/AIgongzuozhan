@@ -14,7 +14,6 @@ export async function testImageGeneration() {
 
     const imageDataUrl = await UnifiedAIService.generateImage(prompt, {
       aspectRatio: '1:1',
-      provider: 'kegeai',
       model: 'gemini-3-pro-image-preview'
     });
 

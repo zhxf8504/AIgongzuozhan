@@ -26,7 +26,7 @@ interface RechargeRecord {
 
 interface ConsumptionRecord {
   time: string;
-  type: '生成图片' | '生成视频';
+  type: '生成图片' | '生成视频' | string;
   pointsConsumed: number;
   remainingPoints: number;
 }
@@ -354,7 +354,15 @@ const ProfileCenter: React.FC<ProfileCenterProps> = ({ user, onClose }) => {
                           <td className="px-6 py-4 text-sm text-gray-400">{record.time}</td>
                           <td className="px-6 py-4">
                             <span className="inline-flex items-center gap-2 text-sm text-gray-300">
-                              {record.type === '生成图片' ? '🖼️' : '🎬'}
+                              {record.type === '生成图片' ? '🖼️' :
+                               record.type === '生成视频' ? '🎬' :
+                               record.type === '导演分析' ? '🎬' :
+                               record.type === '服化道设计' ? '👗' :
+                               record.type === '分镜编写' ? '📋' :
+                               record.type === '图片编辑' ? '✂️' :
+                               record.type === '图片超分' ? '🔍' :
+                               record.type === '局部重绘' ? '🖌️' :
+                               record.type === '上传下载' ? '📤' : '💫'}
                               {record.type}
                             </span>
                           </td>

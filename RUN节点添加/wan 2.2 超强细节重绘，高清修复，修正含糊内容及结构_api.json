@@ -1,0 +1,369 @@
+{
+  "1": {
+    "inputs": {
+      "unet_name": "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Load Diffusion Model"
+    }
+  },
+  "2": {
+    "inputs": {
+      "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+      "type": "wan",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Load CLIP"
+    }
+  },
+  "3": {
+    "inputs": {
+      "lora_name": "lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank64_bf16.safetensors",
+      "strength_model": 1,
+      "model": [
+        "1",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoraLoaderModelOnly"
+    }
+  },
+  "4": {
+    "inputs": {
+      "text": [
+        "27",
+        0
+      ],
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Prompt)"
+    }
+  },
+  "5": {
+    "inputs": {
+      "text": "丑陋的，残缺的，低质量",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Prompt)"
+    }
+  },
+  "7": {
+    "inputs": {
+      "seed": 359673178227210,
+      "steps": 9,
+      "cfg": 1,
+      "sampler_name": "uni_pc",
+      "scheduler": "simple",
+      "denoise": 0.12000000000000002,
+      "model": [
+        "8",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "13",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "KSampler"
+    }
+  },
+  "8": {
+    "inputs": {
+      "sage_attention": "auto",
+      "allow_compile": false,
+      "model": [
+        "3",
+        0
+      ]
+    },
+    "class_type": "PathchSageAttentionKJ",
+    "_meta": {
+      "title": "Patch Sage Attention KJ"
+    }
+  },
+  "10": {
+    "inputs": {
+      "vae_name": "wan_2.1_vae_Comfy-Org.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "13": {
+    "inputs": {
+      "pixels": [
+        "21",
+        0
+      ],
+      "vae": [
+        "10",
+        0
+      ]
+    },
+    "class_type": "VAEEncode",
+    "_meta": {
+      "title": "VAE Encode"
+    }
+  },
+  "14": {
+    "inputs": {
+      "samples": [
+        "7",
+        0
+      ],
+      "vae": [
+        "10",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "17": {
+    "inputs": {
+      "image": "45b2575096e34d082387dcc337f61a370978ee929b55313f599cbb7a5b23d0e7.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image"
+    }
+  },
+  "18": {
+    "inputs": {
+      "rgthree_comparer": {
+        "images": [
+          {
+            "name": "A",
+            "selected": true,
+            "url": "/view?filename=rgthree.compare._temp_iegyk_00001_omyqp_1768713937.jpg&type=temp&subfolder=&rand=0.5190515704609793&Rh-Comfy-Auth=eyJ1c2VySWQiOiIwY2E1NTgyMWFiZmQxYzU4MDg1NWVkOWU0NTkyYzk0ZiIsInNpZ25FeHBpcmUiOjE3NjkzMTg0MjYxMTMsInRzIjoxNzY4NzEzNjI2MTEzLCJzaWduIjoiMWM5NDAyYmJkNzRiMGYxMTVkMDUwNzU3OWJlNThlMDUifQ==&Rh-Identify=0ca55821abfd1c580855ed9e4592c94f"
+          },
+          {
+            "name": "B",
+            "selected": true,
+            "url": "/view?filename=rgthree.compare._temp_iegyk_00002_vuhll_1768713939.jpg&type=temp&subfolder=&rand=0.5609929541304359&Rh-Comfy-Auth=eyJ1c2VySWQiOiIwY2E1NTgyMWFiZmQxYzU4MDg1NWVkOWU0NTkyYzk0ZiIsInNpZ25FeHBpcmUiOjE3NjkzMTg0MjYxMTMsInRzIjoxNzY4NzEzNjI2MTEzLCJzaWduIjoiMWM5NDAyYmJkNzRiMGYxMTVkMDUwNzU3OWJlNThlMDUifQ==&Rh-Identify=0ca55821abfd1c580855ed9e4592c94f"
+          }
+        ]
+      },
+      "image_a": [
+        "30",
+        0
+      ],
+      "image_b": [
+        "17",
+        0
+      ]
+    },
+    "class_type": "Image Comparer (rgthree)",
+    "_meta": {
+      "title": "Image Comparer (rgthree)"
+    }
+  },
+  "21": {
+    "inputs": {
+      "width": 2048,
+      "height": 2048,
+      "upscale_method": "nearest-exact",
+      "keep_proportion": "resize",
+      "pad_color": "0, 0, 0",
+      "crop_position": "center",
+      "divisible_by": 16,
+      "device": "cpu",
+      "image": [
+        "17",
+        0
+      ]
+    },
+    "class_type": "ImageResizeKJv2",
+    "_meta": {
+      "title": "Resize Image v2"
+    }
+  },
+  "23": {
+    "inputs": {
+      "images": [
+        "14",
+        0
+      ]
+    },
+    "class_type": "PreviewImage",
+    "_meta": {
+      "title": "Preview Image"
+    }
+  },
+  "24": {
+    "inputs": {
+      "text": "详细列出图中的所有东西，如果知道其具体学名，就写出具体学名，避免只写大类，例如 flower -> rose, 只返回英文名称，用逗号分隔",
+      "model": "Qwen3-VL-8B-Instruct",
+      "quantization": "8bit",
+      "keep_model_loaded": false,
+      "temperature": 0.4,
+      "max_new_tokens": 512,
+      "min_pixels": 200704,
+      "max_pixels": 1003520,
+      "seed": 1764,
+      "attention": "flash_attention_2",
+      "image": [
+        "17",
+        0
+      ]
+    },
+    "class_type": "Qwen3_VQA",
+    "_meta": {
+      "title": "Qwen3 VQA"
+    }
+  },
+  "27": {
+    "inputs": {
+      "delimiter": ", ",
+      "clean_whitespace": "true",
+      "text_a": [
+        "28",
+        0
+      ],
+      "text_b": [
+        "37",
+        0
+      ]
+    },
+    "class_type": "Text Concatenate",
+    "_meta": {
+      "title": "Text Concatenate"
+    }
+  },
+  "28": {
+    "inputs": {
+      "value": "丰富的细节，8k, 细节明确,"
+    },
+    "class_type": "PrimitiveString",
+    "_meta": {
+      "title": "String"
+    }
+  },
+  "29": {
+    "inputs": {
+      "preview": "丰富的细节，8k, 细节明确,, man, soldier, armor, sword, cape, snow, flag, spear, helmet, battlefield, winter, army, battle, warrior, military uniform, chainmail, metal armor, snowflake, ground, sky, clouds, wind, snowstorm, marching, formation, historical costume, medieval armor, infantry, weapon, shield, battle standard, flagpole, battle cry, cold weather, frost, ice, snow-covered ground, historical reenactment, fantasy, epic, cinematic, film, movie, scene, action, drama, war, conflict, leadership, commander, general, troops, soldiers in formation, snowy battlefield, snowfall, winter warfare, historical battle, ancient warfare, warrior's stance, determined expression, dark sky, gray clouds, snow-covered battlefield, military campaign, historical drama, epic battle, cinematic scene, war movie, historical film, fantasy film, action movie, drama movie, war scene, battle scene, snowy war, winter war, historical reenactment, fantasy war, epic war, cinematic war, battle movie, historical action, war drama, fantasy action, cinematic drama, historical fantasy, epic fantasy, war epic, cinematic fantasy, historical war, fantasy war, epic fantasy war, cinematic war movie, historical battle movie, fantasy battle movie, epic battle movie, cinematic battle movie, war epic movie, fantasy epic movie, cinematic fantasy movie, historical war epic, fantasy war epic, cinematic war epic, historical fantasy epic, epic fantasy war, cinematic fantasy war, historical war fantasy, fantasy war epic, cinematic war fantasy, historical fantasy war epic, epic fantasy war movie, cinematic fantasy war movie, historical war fantasy movie, fantasy war epic movie, cinematic war fantasy movie, historical fantasy war epic movie, epic fantasy war cinematic movie, cinematic fantasy war historical movie, historical war fantasy epic movie, fantasy war epic cinematic movie, cinematic war fantasy historical movie, historical fantasy war epic cinematic movie, epic fantasy war cinematic historical movie, cinematic fantasy war historical epic movie, historical war fantasy epic cinematic movie, fantasy war epic cinematic historical movie, cinematic war fantasy historical epic movie, historical fantasy war epic cinematic historical movie, epic fantasy war cinematic historical fantasy movie, cinematic fantasy war historical epic fantasy movie, historical war fantasy epic cinematic historical fantasy movie, fantasy war epic cinematic historical fantasy war movie, cinematic war fantasy historical epic fantasy war movie, historical fantasy war epic cinematic historical fantasy war movie, epic fantasy war cinematic historical fantasy war epic movie, cinematic fantasy war historical epic fantasy war epic movie, historical war fantasy epic cinematic historical fantasy",
+      "source": [
+        "27",
+        0
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "Preview as Text"
+    }
+  },
+  "30": {
+    "inputs": {
+      "scale": 2,
+      "num_steps": 25,
+      "seed": 3798555399,
+      "interpolation": "lanczos4",
+      "images": [
+        "14",
+        0
+      ]
+    },
+    "class_type": "PMRF",
+    "_meta": {
+      "title": "PMRF"
+    }
+  },
+  "31": {
+    "inputs": {
+      "images": [
+        "30",
+        0
+      ]
+    },
+    "class_type": "PreviewImage",
+    "_meta": {
+      "title": "Preview Image"
+    }
+  },
+  "32": {
+    "inputs": {
+      "filename_prefix": "ComfyUI",
+      "images": [
+        "30",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Image"
+    }
+  },
+  "35": {
+    "inputs": {
+      "preview": "[\n    \"man, soldier, armor, sword, cape, snow, flag, spear, helmet, battlefield, winter, army, battle, warrior, military uniform, chainmail, metal armor, snowflake, ground, sky, clouds, wind, snowstorm, marching, formation, historical costume, medieval armor, infantry, weapon, shield, battle standard, flagpole, battle cry, cold weather, frost, ice, snow-covered ground, historical reenactment, fantasy, epic, cinematic, film, movie, scene, action, drama, war, conflict, leadership, commander, general, troops, soldiers in formation, snowy battlefield, snowfall, winter warfare, historical battle, ancient warfare, warrior's stance, determined expression, dark sky, gray clouds, snow-covered battlefield, military campaign, historical drama, epic battle, cinematic scene, war movie, historical film, fantasy film, action movie, drama movie, war scene, battle scene, snowy war, winter war, historical reenactment, fantasy war, epic war, cinematic war, battle movie, historical action, war drama, fantasy action, cinematic drama, historical fantasy, epic fantasy, war epic, cinematic fantasy, historical war, fantasy war, epic fantasy war, cinematic war movie, historical battle movie, fantasy battle movie, epic battle movie, cinematic battle movie, war epic movie, fantasy epic movie, cinematic fantasy movie, historical war epic, fantasy war epic, cinematic war epic, historical fantasy epic, epic fantasy war, cinematic fantasy war, historical war fantasy, fantasy war epic, cinematic war fantasy, historical fantasy war epic, epic fantasy war movie, cinematic fantasy war movie, historical war fantasy movie, fantasy war epic movie, cinematic war fantasy movie, historical fantasy war epic movie, epic fantasy war cinematic movie, cinematic fantasy war historical movie, historical war fantasy epic movie, fantasy war epic cinematic movie, cinematic war fantasy historical movie, historical fantasy war epic cinematic movie, epic fantasy war cinematic historical movie, cinematic fantasy war historical epic movie, historical war fantasy epic cinematic movie, fantasy war epic cinematic historical movie, cinematic war fantasy historical epic movie, historical fantasy war epic cinematic historical movie, epic fantasy war cinematic historical fantasy movie, cinematic fantasy war historical epic fantasy movie, historical war fantasy epic cinematic historical fantasy movie, fantasy war epic cinematic historical fantasy war movie, cinematic war fantasy historical epic fantasy war movie, historical fantasy war epic cinematic historical fantasy war movie, epic fantasy war cinematic historical fantasy war epic movie, cinematic fantasy war historical epic fantasy war epic movie, historical war fantasy epic cinematic historical fantasy\"\n]",
+      "source": [
+        "24",
+        0
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "Preview as Text"
+    }
+  },
+  "37": {
+    "inputs": {
+      "find1": "[",
+      "replace1": "  ",
+      "find2": "]",
+      "replace2": " ",
+      "find3": "\"",
+      "replace3": " ",
+      "text": [
+        "38",
+        0
+      ]
+    },
+    "class_type": "CR Text Replace",
+    "_meta": {
+      "title": "🔤 CR Text Replace"
+    }
+  },
+  "38": {
+    "inputs": {
+      "text": "man, soldier, armor, sword, cape, snow, flag, spear, helmet, battlefield, winter, army, battle, warrior, military uniform, chainmail, metal armor, snowflake, ground, sky, clouds, wind, snowstorm, marching, formation, historical costume, medieval armor, infantry, weapon, shield, battle standard, flagpole, battle cry, cold weather, frost, ice, snow-covered ground, historical reenactment, fantasy, epic, cinematic, film, movie, scene, action, drama, war, conflict, leadership, commander, general, troops, soldiers in formation, snowy battlefield, snowfall, winter warfare, historical battle, ancient warfare, warrior's stance, determined expression, dark sky, gray clouds, snow-covered battlefield, military campaign, historical drama, epic battle, cinematic scene, war movie, historical film, fantasy film, action movie, drama movie, war scene, battle scene, snowy war, winter war, historical reenactment, fantasy war, epic war, cinematic war, battle movie, historical action, war drama, fantasy action, cinematic drama, historical fantasy, epic fantasy, war epic, cinematic fantasy, historical war, fantasy war, epic fantasy war, cinematic war movie, historical battle movie, fantasy battle movie, epic battle movie, cinematic battle movie, war epic movie, fantasy epic movie, cinematic fantasy movie, historical war epic, fantasy war epic, cinematic war epic, historical fantasy epic, epic fantasy war, cinematic fantasy war, historical war fantasy, fantasy war epic, cinematic war fantasy, historical fantasy war epic, epic fantasy war movie, cinematic fantasy war movie, historical war fantasy movie, fantasy war epic movie, cinematic war fantasy movie, historical fantasy war epic movie, epic fantasy war cinematic movie, cinematic fantasy war historical movie, historical war fantasy epic movie, fantasy war epic cinematic movie, cinematic war fantasy historical movie, historical fantasy war epic cinematic movie, epic fantasy war cinematic historical movie, cinematic fantasy war historical epic movie, historical war fantasy epic cinematic movie, fantasy war epic cinematic historical movie, cinematic war fantasy historical epic movie, historical fantasy war epic cinematic historical movie, epic fantasy war cinematic historical fantasy movie, cinematic fantasy war historical epic fantasy movie, historical war fantasy epic cinematic historical fantasy movie, fantasy war epic cinematic historical fantasy war movie, cinematic war fantasy historical epic fantasy war movie, historical fantasy war epic cinematic historical fantasy war movie, epic fantasy war cinematic historical fantasy war epic movie, cinematic fantasy war historical epic fantasy war epic movie, historical war fantasy epic cinematic historical fantasy",
+      "anything": [
+        "24",
+        0
+      ]
+    },
+    "class_type": "easy showAnything",
+    "_meta": {
+      "title": "Show Any"
+    }
+  }
+}

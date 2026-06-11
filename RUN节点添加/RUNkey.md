@@ -1,0 +1,25 @@
+fe170187e0674ec781d93a4be512c473
+62f97139d88447dd9b83815345194a25
+bb51e5e7a5c04e04a691e2b2a0489a75
+a2c734e7da244fbb8b89ced9d276dcbe
+3b21398114ad49788f767cf8518a7e1f
+427110597ec74ee6b73c62cbd553e635
+f5d0274f0d8e4f43828aca15977a9d7a
+ed1c9e6636b1482dba0c95dd559a5c0f
+9a43414f42b246de85e553f16ffd35ea
+6ae8ad650f294a7580812e28d16b29cb
+3b91df24d6aa4efe97d283dae36e46ed
+79c8fd87cebb49309f0d3184dfb45437
+1f0dda89afc44e239ea231ff57ce0c8c
+469a3475ded34211be41c5c6de477e59
+cf0e74170731462698968e3da5605669
+48f96c8db80046499884c7ce8aa43244
+4c9224198280470cbfe3805764276002
+f9311204f49447a79eb0c591e6b4d90e
+
+以上是RUN的apikey。请帮我添加到令牌池，在令牌池里增加RUN令牌。
+修改本地 `tokenConfig.cjs` 添加59个令牌
+✅ 上传到服务器 `/www/wwwroot/dazzling-star/server/tokenConfig.cjs`
+✅ 重启 upload-server: `pm2 restart upload-server`
+
+添加完令牌之后，所有的RNU节点，使用令牌池中的令牌，并采取入宫kegeai一样的轮询方式。

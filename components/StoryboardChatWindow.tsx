@@ -3,7 +3,7 @@
  * v3.3.0: 固定在画布左侧，支持折叠/展开，生成分镜提示词
  */
 
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import { ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
 import {
   StoryboardChatState,
@@ -27,14 +27,25 @@ interface StoryboardChatWindowProps {
 const StoryboardChatWindow: React.FC<StoryboardChatWindowProps> = ({
   onConsumePoints
 }) => {
+  // ===== 从 localStorage 恢复数据的辅助函数 =====
+  const loadFromStorage = <T,>(key: string, defaultValue: T): T => {
+    try {
+      const saved = localStorage.getItem(key);
+      return saved ? JSON.parse(saved) : defaultValue;
+    } catch (error) {
+      console.error(`恢复 ${key} 失败:`, error);
+      return defaultValue;
+    }
+  };
+
   // ===== 状态管理 =====
   const [isExpanded, setIsExpanded] = useState(true);
 
-  // 输入状态
-  const [scriptText, setScriptText] = useState('');
-  const [visualStyle, setVisualStyle] = useState('国漫');
-  const [targetMedium, setTargetMedium] = useState('漫剧');
-  const [aspectRatio, setAspectRatio] = useState('16:9');
+  // 输入状态（从 localStorage 恢复）
+  const [scriptText, setScriptText] = useState(() => loadFromStorage('storyboard_scriptText', ''));
+  const [visualStyle, setVisualStyle] = useState(() => loadFromStorage('storyboard_visualStyle', '国漫'));
+  const [targetMedium, setTargetMedium] = useState(() => loadFromStorage('storyboard_targetMedium', '漫剧'));
+  const [aspectRatio, setAspectRatio] = useState(() => loadFromStorage('storyboard_aspectRatio', '16:9'));
 
   // 生成步骤状态
   const [steps, setSteps] = useState<GenerationStep[]>([
@@ -44,11 +55,19 @@ const StoryboardChatWindow: React.FC<StoryboardChatWindowProps> = ({
     { name: 'motionPrompts', label: '动态提示词', status: 'idle', progress: 0 }
   ]);
 
-  // 输出数据状态
-  const [beatBreakdown, setBeatBreakdown] = useState<BeatBreakdown | null>(null);
-  const [beatBoardPrompt, setBeatBoardPrompt] = useState<BeatBoardPrompt | null>(null);
-  const [sequenceBoardPrompt, setSequenceBoardPrompt] = useState<SequenceBoardPrompt | null>(null);
-  const [motionPromptResult, setMotionPromptResult] = useState<MotionPromptResult | null>(null);
+  // 输出数据状态（从 localStorage 恢复）
+  const [beatBreakdown, setBeatBreakdown] = useState<BeatBreakdown | null>(() =>
+    loadFromStorage<BeatBreakdown | null>('storyboard_beatBreakdown', null)
+  );
+  const [beatBoardPrompt, setBeatBoardPrompt] = useState<BeatBoardPrompt | null>(() =>
+    loadFromStorage<BeatBoardPrompt | null>('storyboard_beatBoardPrompt', null)
+  );
+  const [sequenceBoardPrompt, setSequenceBoardPrompt] = useState<SequenceBoardPrompt | null>(() =>
+    loadFromStorage<SequenceBoardPrompt | null>('storyboard_sequenceBoardPrompt', null)
+  );
+  const [motionPromptResult, setMotionPromptResult] = useState<MotionPromptResult | null>(() =>
+    loadFromStorage<MotionPromptResult | null>('storyboard_motionPromptResult', null)
+  );
 
   // 选择哪些九宫格需要生成四宫格
   const [selectedSequenceGrids, setSelectedSequenceGrids] = useState<number[]>([]);
@@ -95,6 +114,157 @@ const StoryboardChatWindow: React.FC<StoryboardChatWindowProps> = ({
         : step
     ));
   }, []);
+
+  // ===== 自动保存到 localStorage =====
+  // 保存输入状态
+  useEffect(() => {
+    try {
+      localStorage.setItem('storyboard_scriptText', JSON.stringify(scriptText));
+    } catch (error: any) {
+      if (error.name === 'QuotaExceededError') {
+        console.warn('⚠️ localStorage 配额超出，清理旧数据...');
+        // 清理大数据项为剧本文本腾出空间
+        ['storyboard_sequenceBoardPrompt', 'storyboard_motionPromptResult', 'storyboard_beatBoardPrompt'].forEach(key => {
+          try {
+            localStorage.removeItem(key);
+            console.log(`🗑️ 已清理: ${key}`);
+          } catch (e) {}
+        });
+        // 重试保存
+        try {
+          localStorage.setItem('storyboard_scriptText', JSON.stringify(scriptText));
+        } catch (retryError) {
+          console.log('ℹ️ scriptText 未缓存（配额不足）');
+        }
+      } else {
+        console.error('保存 scriptText 失败:', error);
+      }
+    }
+  }, [scriptText]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('storyboard_visualStyle', JSON.stringify(visualStyle));
+    } catch (error) {
+      console.error('保存 visualStyle 失败:', error);
+    }
+  }, [visualStyle]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('storyboard_targetMedium', JSON.stringify(targetMedium));
+    } catch (error) {
+      console.error('保存 targetMedium 失败:', error);
+    }
+  }, [targetMedium]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('storyboard_aspectRatio', JSON.stringify(aspectRatio));
+    } catch (error) {
+      console.error('保存 aspectRatio 失败:', error);
+    }
+  }, [aspectRatio]);
+
+  // 保存输出数据状态
+  useEffect(() => {
+    try {
+      localStorage.setItem('storyboard_beatBreakdown', JSON.stringify(beatBreakdown));
+    } catch (error: any) {
+      if (error.name === 'QuotaExceededError') {
+        console.warn('⚠️ localStorage 配额超出，清理旧数据...');
+        // 清理较大的数据项
+        ['storyboard_sequenceBoardPrompt', 'storyboard_motionPromptResult'].forEach(key => {
+          try {
+            localStorage.removeItem(key);
+            console.log(`🗑️ 已清理: ${key}`);
+          } catch (e) {}
+        });
+        console.log('ℹ️ beatBreakdown 未缓存（配额不足）');
+      } else {
+        console.error('保存 beatBreakdown 失败:', error);
+      }
+    }
+  }, [beatBreakdown]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('storyboard_beatBoardPrompt', JSON.stringify(beatBoardPrompt));
+    } catch (error: any) {
+      if (error.name === 'QuotaExceededError') {
+        console.warn('⚠️ localStorage 配额超出，清理旧数据...');
+        // 清理更大的数据项
+        ['storyboard_sequenceBoardPrompt', 'storyboard_motionPromptResult'].forEach(key => {
+          try {
+            localStorage.removeItem(key);
+            console.log(`🗑️ 已清理: ${key}`);
+          } catch (e) {}
+        });
+        // 如果仍然超出，尝试重新保存（自动触发进一步清理）
+        try {
+          localStorage.setItem('storyboard_beatBoardPrompt', JSON.stringify(beatBoardPrompt));
+        } catch (retryError) {
+          console.log('ℹ️ beatBoardPrompt 未缓存（配额不足），但不影响功能');
+        }
+      } else {
+        console.error('保存 beatBoardPrompt 失败:', error);
+      }
+    }
+  }, [beatBoardPrompt]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('storyboard_sequenceBoardPrompt', JSON.stringify(sequenceBoardPrompt));
+    } catch (error: any) {
+      if (error.name === 'QuotaExceededError') {
+        console.warn('⚠️ localStorage 配额超出，清理旧数据...');
+        // 清理历史缓存
+        ['storyboard_beatBoardPrompt', 'storyboard_beatBreakdown', 'storyboard_motionPromptResult'].forEach(key => {
+          localStorage.removeItem(key);
+        });
+        console.log('ℹ️ sequenceBoardPrompt 未缓存（数据过大）');
+      } else {
+        console.error('保存 sequenceBoardPrompt 失败:', error);
+      }
+    }
+  }, [sequenceBoardPrompt]);
+
+  // v3.6.0 智能存储：自动清理旧数据避免配额超出
+  useEffect(() => {
+    if (!motionPromptResult) return;
+
+    try {
+      localStorage.setItem('storyboard_motionPromptResult', JSON.stringify(motionPromptResult));
+    } catch (error: any) {
+      if (error.name === 'QuotaExceededError') {
+        console.warn('⚠️ localStorage 配额超出，正在清理旧数据...');
+
+        // 清理策略：按数据大小从大到小清理
+        const keysToClean = [
+          'storyboard_sequenceBoardPrompt',  // 四宫格提示词（最大）
+          'storyboard_beatBoardPrompt',      // 九宫格提示词
+          'storyboard_beatBreakdown',        // 节拍拆解
+          'storyboard_scriptText'            // 剧本文本
+        ];
+
+        // 清理旧数据
+        keysToClean.forEach(key => {
+          try {
+            localStorage.removeItem(key);
+            console.log(`🗑️ 已清理: ${key}`);
+          } catch (e) {
+            // 忽略清理错误
+          }
+        });
+
+        // 重试存储（不存储，避免再次超出配额）
+        // 动态提示词不是必须缓存的数据，失败后不影响功能
+        console.log('ℹ️ motionPromptResult 未缓存（数据过大），但不影响功能使用');
+      } else {
+        console.error('保存 motionPromptResult 失败:', error);
+      }
+    }
+  }, [motionPromptResult]);
 
   // ===== v3.5.0: 暂停/重启功能 =====
 

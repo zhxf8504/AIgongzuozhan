@@ -20,10 +20,33 @@ export async function compressBase64Image(
   base64Image: string,
   options: CompressionOptions = {}
 ): Promise<string> {
-  // 如果已经是 HTTPS URL，直接返回（无需压缩）
+  // 🔧 如果是 HTTPS URL，先下载为 Base64
   if (base64Image.startsWith('https://') || base64Image.startsWith('http://')) {
-    console.log('[图片压缩] 检测到 URL 格式，跳过压缩:', base64Image);
-    return base64Image;
+    console.log('[图片压缩] 检测到 URL 格式，开始下载并转换为 Base64:', base64Image);
+    try {
+      // 下载图片并转换为 Base64
+      const response = await fetch(base64Image);
+      if (!response.ok) {
+        console.error('[图片压缩] URL 下载失败:', response.status, response.statusText);
+        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+      }
+
+      const blob = await response.blob();
+      const base64Data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(reader.result as string);
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
+
+      console.log('[图片压缩] URL 下载完成，大小:', base64Data.length, '字符');
+
+      // 递归调用，对下载的 Base64 图片进行压缩
+      return compressBase64Image(base64Data, options);
+    } catch (error) {
+      console.error('[图片压缩] URL 下载失败，返回原 URL:', error);
+      return base64Image; // 下载失败，返回原 URL
+    }
   }
 
   // 如果不是有效的 Base64 格式，直接返回

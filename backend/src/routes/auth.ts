@@ -4,6 +4,9 @@ import { authenticateToken } from '../middlewares/auth';
 
 const router = Router();
 
+// 发送短信验证码
+router.post('/send-verify-code', AuthController.sendVerifyCode);
+
 // 用户注册
 router.post('/register', AuthController.register);
 
