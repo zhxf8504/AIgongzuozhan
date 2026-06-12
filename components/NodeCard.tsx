@@ -1145,6 +1145,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
   // ========== ZIYOU_VIDEO 自动恢复轮询（页面刷新后恢复进度） ==========
   const ziyouPollActiveRef = useRef(false);
   const sd2PollActiveRef = useRef(false);
+  const refundedRef = useRef(false);
+  const pointsCostRef = useRef(0);
+  const taskIdRef = useRef('');
   useEffect(() => {
     if (
       node.type !== NodeType.ZIYOU_VIDEO ||
@@ -1180,16 +1183,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
         clearInterval(resumeInterval);
         if (isSD2) {
           sd2PollActiveRef.current = false;
-          const errMsg = `SD2 生成超时（已等待15分钟），已退回 ${pointsCost} 点。可能原因：SD2 服务繁忙、图片解析失败或模型不可用。`;
-          onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
-          await onRefundPoints(pointsCost, `SD2 视频生成超时退回`);
-          alert(`⏱️ SD2 生成超时（15分钟）\n已退回 ${pointsCost} 点\n\n可能原因：\n• SD2 服务繁忙\n• 图片解析失败\n• 模型不可用\n\n请稍后重试或切换 RunningHub 引擎。`);
+          const errMsg = `SD2 生成超时（已等待15分钟）\n点数未退回，请联系管理员处理。\n任务ID: ${taskId}`;
+          onUpdateContent({ ...node.content, status: 'timeout', errorMessage: errMsg, taskId });
         } else {
           ziyouPollActiveRef.current = false;
-          const errMsg = `RunningHub 生成超时（已等待15分钟），已退回 ${pointsCost} 点。可能原因：队列过长、工作流异常或目标服务不可用。`;
-          onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
-          await onRefundPoints(pointsCost, `真人模型视频生成超时退回（${runResolution}，${duration}秒）`);
-          alert(`⏱️ RunningHub 生成超时（15分钟）\n已退回 ${pointsCost} 点\n\n可能原因：\n• RunningHub 队列过长\n• 工作流配置异常\n• 目标服务不可用\n\n请稍后重试或切换引擎。`);
+          const errMsg = `RunningHub 生成超时（已等待15分钟）\n点数未退回，请联系管理员处理。\n任务ID: ${taskId}`;
+          onUpdateContent({ ...node.content, status: 'timeout', errorMessage: errMsg, taskId });
         }
         return;
       }
@@ -1229,6 +1228,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
               clearInterval(resumeInterval);
               sd2PollActiveRef.current = false;
               failed = true;
+              // 防重复退点
+              if (refundedRef.current) {
+                console.log('[SD2 恢复轮询] 已退点过，跳过');
+                return;
+              }
+              refundedRef.current = true;
               const sd2ErrMsg = statusData.error?.message || statusData.error?.detail || statusData.message || '生成失败';
               let sd2UserMsg = sd2ErrMsg;
               if (sd2ErrMsg.includes('image') || sd2ErrMsg.includes('picture') || sd2ErrMsg.includes('图片')) {
@@ -1238,10 +1243,36 @@ const NodeCard: React.FC<NodeCardProps> = ({
               } else if (sd2ErrMsg.includes('model')) {
                 sd2UserMsg = `模型异常: ${sd2ErrMsg}\n\n建议：\n1. 当前模型可能不可用\n2. 尝试切换不同的模型或分辨率`;
               }
-              const errMsg = `${sd2UserMsg}\n\n已退回 ${pointsCost} 点`;
-              onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
-              await onRefundPoints(pointsCost, `SD2 视频生成失败退回`);
-              alert(`⏱️ SD2 生成失败（页面刷新后恢复轮询检测到）\n已退回 ${pointsCost} 点\n\n错误详情：\n${sd2UserMsg}`);
+
+              // 调用后端验证并退点
+              const token = localStorage.getItem('dazzling_star_token');
+              try {
+                const refundResp = await fetch('/api/sd2/request-refund', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({
+                    taskId,
+                    pointsCost: pointsCostRef.current || node.content.pointsCost || pointsCost,
+                    failReason: sd2UserMsg,
+                  }),
+                });
+                const refundData = await refundResp.json();
+                const errMsg = `${sd2UserMsg}\n\n${refundData.message || '点数未退回'}`;
+                onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
+                if (refundData.refunded) {
+                  alert(`⏱️ SD2 生成失败（页面刷新后恢复轮询检测到）\n已退回 ${pointsCost} 点\n\n错误详情：\n${sd2UserMsg}`);
+                } else {
+                  alert(`⏱️ SD2 生成失败（页面刷新后恢复轮询检测到）\n点数未退回\n\n${refundData.message || '原因：任务状态非 failed'}`);
+                }
+              } catch (refundErr) {
+                console.error('[SD2 恢复轮询] 退点请求失败:', refundErr);
+                const errMsg = `${sd2UserMsg}\n\n退点请求失败，请联系管理员`;
+                onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
+                alert(`⏱️ SD2 生成失败\n退点请求失败，请联系管理员\n\n错误详情：\n${sd2UserMsg}`);
+              }
             }
           }
         } else {
@@ -1272,6 +1303,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
             clearInterval(resumeInterval);
             ziyouPollActiveRef.current = false;
             failed = true;
+            // 防重复退点
+            if (refundedRef.current) {
+              console.log('[RH 恢复轮询] 已退点过，跳过');
+              return;
+            }
+            refundedRef.current = true;
             const rhErrMsg = task.errorMessage || task.message || task.error || '生成失败';
             let rhSuggestedActions = '\n\n建议：\n1. 请稍后重试\n2. 如问题持续，请联系技术支持';
 
@@ -1289,10 +1326,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
               rhSuggestedActions = '\n\n建议：\n1. 参考视频格式可能不兼容\n2. 尝试移除参考视频单独测试\n3. 检查视频文件大小是否超限';
             }
 
-            const errMsg = `${rhErrMsg}${rhSuggestedActions}\n\n已退回 ${pointsCost} 点`;
+            // 调用后端验证并退点（通过 taskId 去重）
+            const refundAmount = pointsCostRef.current || node.content.pointsCost || pointsCost;
+            const errMsg = `${rhErrMsg}${rhSuggestedActions}\n\n已退回 ${refundAmount} 点`;
             onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
-            await onRefundPoints(pointsCost, `真人模型视频生成失败退回（${runResolution}，${duration}秒）`);
-            alert(`🎬 真人模型生成失败（页面刷新后恢复轮询检测到）\n已退回 ${pointsCost} 点\n\n错误详情：\n${rhErrMsg}${rhSuggestedActions}`);
+            await onRefundPoints(refundAmount, `真人模型视频生成失败退回（${runResolution}，${duration}秒）`, taskId);
+            alert(`🎬 真人模型生成失败（页面刷新后恢复轮询检测到）\n已退回 ${refundAmount} 点\n\n错误详情：\n${rhErrMsg}${rhSuggestedActions}`);
           }
         }
 
@@ -1301,6 +1340,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
         }
       } catch (e) {
         console.error('[自有视频] 恢复轮询失败:', e);
+        clearInterval(resumeInterval);
       }
     }, isSD2 ? 5000 : 30000); // SD2 轮询间隔 5 秒，RunningHub 30 秒
 
@@ -1357,6 +1397,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
           return;
         }
         console.log('✅ [NodeCard] 点数扣除成功');
+
+        // 保存 pointsCost 到 node.content，防止退点时金额错误
+        onUpdateContent({
+          ...node.content,
+          pointsCost: imagePoints,
+        });
 
         let finalPrompt = '';
         let model = '';
@@ -1505,7 +1551,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
         } else {
           console.error('❌ [NodeCard] 图片生成失败，image 为 null，退回点数');
           try {
-            await onRefundPoints(200, `生图失败退回点数 - ${node.type === NodeType.CHARACTER ? '角色' : node.type === NodeType.ITEM ? '物品' : '场景'}`);
+            const refundAmount = node.content.pointsCost || 200;
+            await onRefundPoints(refundAmount, `生图失败退回点数 - ${node.type === NodeType.CHARACTER ? '角色' : node.type === NodeType.ITEM ? '物品' : '场景'}`);
           } catch (err) {
             console.error('❌ [NodeCard] 点数退回失败:', err);
           }
@@ -1589,6 +1636,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
         const success = await onConsumePoints(storyboardPoints, '生成分镜');
         if (!success) return;
 
+        // 保存 pointsCost 到 node.content
+        onUpdateContent({
+          ...node.content,
+          pointsCost: storyboardPoints,
+          status: 'processing',
+        });
+
         // 获取用户补充说明（参数区文本框）
         const userNote = node.content.userNote || '';
 
@@ -1637,7 +1691,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
         } else {
           console.error('❌ [NodeCard] 分镜图生成失败，退回点数');
           try {
-            await onRefundPoints(200, '生图失败退回点数 - 分镜');
+            const refundAmount = node.content.pointsCost || 200;
+            await onRefundPoints(refundAmount, '生图失败退回点数 - 分镜');
           } catch (err) {
             console.error('❌ [NodeCard] 点数退回失败:', err);
           }
@@ -2784,6 +2839,16 @@ const NodeCard: React.FC<NodeCardProps> = ({
           const success = await onConsumePoints(pointsCost, `SD2 生成视频（${duration}秒，${model}）`);
           if (!success) return;
 
+          // 保存 pointsCost 到 node.content，防止跨节点变量污染
+          onUpdateContent({
+            ...node.content,
+            pointsCost,
+            status: 'processing',
+            taskId: '',
+          });
+          pointsCostRef.current = pointsCost;
+          refundedRef.current = false;
+
           setIsProcessing(true);
 
           try {
@@ -2867,7 +2932,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                         status: 'completed',
                         taskId,
                       });
-                      console.log('✅ [SD2] 完成:', videoUrl);
+                      console.log('✅ [SD2] 任务完成:', taskId);
 
                       // 自动保存生成的视频到服务器
                       autoSaveGeneratedMedia({
@@ -2911,9 +2976,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
           } catch (err: any) {
             console.error('[SD2] 生成异常:', err);
-            await onRefundPoints(pointsCost, `SD2 视频生成失败退回`);
-            onUpdateContent({ ...node.content, status: 'failed', errorMessage: err.message });
-            alert(`SD2 生成失败: ${err.message}`);
+            // 不退点，只提示用户
+            onUpdateContent({
+              ...node.content,
+              status: 'failed',
+              errorMessage: `提交失败: ${err.message}\n\n点数未退回，请联系管理员处理。`
+            });
+            alert(`SD2 任务提交失败\n\n错误：${err.message}\n\n点数未退回，请联系管理员。`);
             setIsProcessing(false);
           }
 
@@ -2989,6 +3058,16 @@ const NodeCard: React.FC<NodeCardProps> = ({
           const pointsCost = Math.ceil(duration * finalPerSecond);
           const success = await onConsumePoints(pointsCost, `真人模型生成视频（${runResolution}，${duration}秒，${referenceImages.length}张参考图，${referenceVideoUrls.length}个参考视频，${referenceAudioUrls.length}个参考音频）`);
           if (!success) return;
+
+          // 保存 pointsCost 到 node.content，防止跨节点变量污染
+          onUpdateContent({
+            ...node.content,
+            pointsCost,
+            status: 'processing',
+            taskId: '',
+          });
+          pointsCostRef.current = pointsCost;
+          refundedRef.current = false;
 
           setIsProcessing(true);
 
@@ -3076,17 +3155,18 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 return;
               }
 
-              // 超时检查：超过900秒则终止
+              // 超时检查：超过900秒则终止（不退点）
               if (Date.now() - pollStartTime > MAX_WAIT_MS) {
                 clearInterval(pollInterval);
-                console.warn('[Seedance 2.0 真人模型] 等待超时（900秒）');
-                if (!refunded) {
-                  refunded = true;
-                  await onRefundPoints(pointsCost, `真人模型视频生成超时退回（${runResolution}，${duration}秒）`);
-                }
-                onUpdateContent({ ...node.content, status: 'failed', errorMessage: `生成超时（已等待15分钟），已退回 ${pointsCost} 点。可能原因：RunningHub 队列过长、工作流配置异常或目标服务不可用。`, taskId });
+                console.warn('[Seedance 2.0 真人模型] 等待超时（900秒），不退点');
+                onUpdateContent({
+                  ...node.content,
+                  status: 'timeout',
+                  errorMessage: `生成超时（已等待15分钟）\n点数未退回，请联系管理员处理。\n任务ID: ${taskId}`,
+                  taskId
+                });
                 setIsProcessing(false);
-                alert(`⏱️ 生成超时（15分钟）\n已退回 ${pointsCost} 点\n\n可能原因：\n• RunningHub 队列过长\n• 工作流配置异常\n• 目标服务不可用\n\n请稍后重试或更换引擎。`);
+                alert(`⏱️ 生成超时（15分钟）\n点数未退回，请联系管理员处理。\n任务ID: ${taskId}`);
                 return;
               }
 
@@ -3121,6 +3201,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   setIsProcessing(false);
                 } else if (task.status === 'FAILED') {
                   clearInterval(pollInterval);
+                  // 防重复退点
+                  if (refundedRef.current) {
+                    console.log('[RH 轮询] 已退点过，跳过');
+                    setIsProcessing(false);
+                    return;
+                  }
+                  refundedRef.current = true;
                   if (!refunded) {
                     refunded = true;
                     const rawErrMsg = task.errorMessage || task.message || task.error || '真人模型生成失败';
@@ -3161,10 +3248,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
           } catch (err) {
             console.error('[Seedance 2.0 真人模型] 生成异常:', err);
-            // 生成失败，退回已扣除的点数（检查是否已退回）
-            if (!refunded) {
-              refunded = true;
-              await onRefundPoints(pointsCost, `真人模型视频生成失败退回（${runResolution}，${duration}秒）`);
+            // 防重复退点
+            if (!refundedRef.current) {
+              refundedRef.current = true;
+              if (!refunded) {
+                refunded = true;
+                await onRefundPoints(pointsCost, `真人模型视频生成失败退回（${runResolution}，${duration}秒）`);
+              }
             }
             alert(`真人模型生成失败: ${(err as any).message || '未知错误'}，已退回 ${pointsCost} 点`);
             setIsProcessing(false);

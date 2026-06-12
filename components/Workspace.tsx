@@ -531,9 +531,9 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints, us
   };
 
   // 点数退回函数 - 生成失败时补偿
-  const handleRefundPoints = async (amount: number, description?: string): Promise<void> => {
+  const handleRefundPoints = async (amount: number, description?: string, taskId?: string): Promise<void> => {
     try {
-      const result = await refundPoints({ amount, description });
+      const result = await refundPoints({ amount, description, relatedId: taskId });
       onUpdatePoints(result.balanceAfter);
       console.log(`点数退回: ${amount} 点 - ${description || '未说明'}`);
     } catch (error: any) {

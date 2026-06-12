@@ -46,6 +46,7 @@ export interface RefundPointsData {
   amount: number;
   description?: string;
   relatedId?: string;
+  taskId?: string;
 }
 
 export interface RefundPointsResponse {

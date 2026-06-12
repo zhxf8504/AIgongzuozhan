@@ -4,6 +4,7 @@ import https from 'https';
 import { config } from '../config';
 import { authenticateToken, AuthRequest } from '../middlewares/auth';
 import { PointsModel } from '../models/PointsModel';
+import pool from '../database/pool';
 
 const router = Router();
 
@@ -226,6 +227,107 @@ router.get('/video/status/:taskId', authenticateToken, async (req: AuthRequest, 
       });
     }
     return res.status(500).json({ success: false, message: error.message || 'SD2 查询失败' });
+  }
+});
+
+/**
+ * POST /api/sd2/request-refund - 退点验证路由
+ * 核心安全逻辑：
+ * 1. 查询 SD2 API 确认任务真实状态
+ * 2. 只有 status='failed' 才退点
+ * 3. 通过数据库唯一约束防止重复退点
+ */
+router.post('/request-refund', authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const { taskId, pointsCost, failReason } = req.body;
+    const userId = req.user!.userId;
+
+    if (!taskId || !pointsCost) {
+      return res.status(400).json({ success: false, message: '缺少必填参数' });
+    }
+
+    console.log(`[SD2 Refund] 用户 ${userId} 请求退点: taskId=${taskId}, points=${pointsCost}`);
+
+    // 第1步：查询 SD2 API 获取任务真实状态
+    let realStatus: string;
+    let realError: string;
+    let videoUrl: string | null = null;
+
+    try {
+      const statusResp = await axios.get(
+        `${SD2_BASE_URL}/v1/video/fetch/${taskId}`,
+        {
+          headers: { 'Authorization': `Bearer ${getNextSD2Token()}` },
+          timeout: 10000,
+          httpsAgent: noKeepAliveAgent,
+        }
+      );
+
+      const raw = statusResp.data;
+      const innerData = raw.data || raw;
+      realStatus = (innerData.status || raw.status || '').toString().toLowerCase();
+      realError = innerData.fail_reason || innerData.error?.message || '';
+      videoUrl = innerData.result_url || innerData.data?.video_url || null;
+    } catch (apiErr: any) {
+      console.error('[SD2 Refund] 查询 API 失败:', apiErr.message);
+      return res.json({
+        success: false,
+        refunded: false,
+        message: '无法验证任务状态，拒绝退点。请联系管理员手动处理。',
+      });
+    }
+
+    // 第2步：验证是否真正失败
+    if (realStatus !== 'failed' && realStatus !== 'fail') {
+      return res.json({
+        success: false,
+        refunded: false,
+        message: `任务状态为 "${realStatus}"，非失败状态，拒绝退点。`,
+      });
+    }
+
+    // 第3步：执行退点
+    try {
+      await PointsModel.refundPoints(
+        userId,
+        pointsCost,
+        `SD2 视频生成失败退回（原因：${realError || failReason || '未知'}）`,
+        taskId
+      );
+    } catch (refundErr: any) {
+      if (refundErr.message && refundErr.message.includes('已退点过')) {
+        return res.json({
+          success: true,
+          refunded: false,
+          message: '该任务已退点过，无法重复退点。',
+        });
+      }
+      throw refundErr;
+    }
+
+    console.log(`[SD2 Refund] 退点成功: user=${userId}, taskId=${taskId}, points=${pointsCost}`);
+
+    // 第4步：记录到 generations 表
+    try {
+      await pool.query(
+        `INSERT INTO generations
+         (user_id, type, engine, status, external_task_id, points_consumed, created_at)
+         VALUES ($1, 'video', 'sd2', 'failed', $2, $3, NOW())
+         ON CONFLICT DO NOTHING`,
+        [userId, taskId, -pointsCost]
+      );
+    } catch (dbErr) {
+      console.error('[SD2 Refund] 写入 generations 失败（非致命）:', dbErr);
+    }
+
+    return res.json({
+      success: true,
+      refunded: true,
+      message: `任务确认失败，已退回 ${pointsCost} 点。`,
+    });
+  } catch (error: any) {
+    console.error('[SD2 Refund] 处理失败:', error);
+    return res.status(500).json({ success: false, refunded: false, message: error.message });
   }
 });
 
