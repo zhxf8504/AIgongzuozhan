@@ -1,5 +1,33 @@
 # 炫彩智星AI短剧工作站 - 更新日志
 
+## [sync] - 2026-06-25 以线上系统为权威源同步源码
+
+### 🔄 源码同步
+
+以线上生产服务器（43.154.80.163，`/www/wwwroot/dazzling-star/`）为唯一权威源，覆盖更新本地工作区源码。
+
+#### 同步内容
+- **前端**：70 项修改 + 16 项新增（App.tsx、components/、services/、types/ 等），含新组件 `MentionInput.tsx`
+- **后端**：采用线上重构后的新架构
+  - 新增统一退点服务 `services/unifiedRefund/`（UnifiedRefundService、PointsRefundService、OrphanConsumeRefundChecker、SyncRefundChecker）
+  - 新增 `config/priceTable.ts`、`middlewares/rateLimiter.ts`、`middlewares/concurrencyMonitor.ts`、`controllers/ApiMonitorController.ts`、`routes/apiMonitor.ts`、`routes/refundNotifications.ts`、`routes/runninghub.ts`、`services/cloudRender/RenderTaskTimeoutScanner.ts` 等
+  - `routes/kegeImageEdit.ts`、`routes/internalSync.ts` 在新架构中已精简为 stub（功能迁移至统一服务）
+
+#### 构建修复（使本地可正常编译）
+- 删除误放在后端目录的孤立前端文件 `backend/src/services/geminiService.ts`（使用浏览器 API、后端无引用，导致 23 个编译错误）
+- 修复 `routes/sd2.ts` 退点调用：`PointsModel.refundPoints` 新签名要求传入 `source_consume_record_id`，反查原始扣点流水补齐第 5 参数 + 幂等错误码识别
+
+#### 验证
+- ✅ 后端 `tsc --noEmit`：0 错误
+- ✅ 前端 `vite build`：构建成功
+
+#### 备份与回滚
+- 同步前快照分支：`backup/local-before-online-sync-20260625`（commit c999436）
+- 物理备份（位于 gongzuozhan 之外）：`各类文件/本地备份_20260625/gongzuozhan_源码与git历史_20260625.tar.gz`
+- 回滚：`git checkout backup/local-before-online-sync-20260625 -- <文件>` 或整体切回备份分支
+
+---
+
 ## [v3.10.4] - 2026-05-05
 
 ### 🟣 模型升级：溶图(BLEND)节点切换到 gpt-image-2-all 新规范
