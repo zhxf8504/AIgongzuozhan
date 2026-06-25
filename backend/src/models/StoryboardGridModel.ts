@@ -8,7 +8,7 @@
  * - 旧方法 create/findByEpisode/listByProject 保留供旧版数据兼容查看
  */
 
-import { pool } from '../database/pool';
+import pool from '../database/pool';
 import {
   StoryboardGrid,
   BeatGridItem,

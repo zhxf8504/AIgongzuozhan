@@ -48,9 +48,9 @@ export class DiagnosticController {
       console.log(`【诊断】找到 ${characters.length} 个角色, ${scenes.length} 个场景提示词`);
 
       // 3. 构建素材映射（会触发日志打印）
-      const mapping = SeedancePromptService['buildAssetMapping'](characters, scenes);
+      const mapping = SeedancePromptService['buildAssetMapping'](characters, scenes, originalScenes);
 
-      // 4. 提取场景位置信息
+      // 4. 提取九宫格位置信息（支持多个九宫格）
       let gridPositions: any[] = [];
       const gridScenes = scenes.filter(s => s.scene_id === 'all_scenes_grid' || s.scene_id.startsWith('scenes_grid_'));
       if (gridScenes.length > 0) {

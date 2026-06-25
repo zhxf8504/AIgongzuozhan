@@ -5,8 +5,10 @@
 // 后端 API 基础地址（生产环境使用空字符串，使用相对路径）
 export const BACKEND_API_BASE_URL = '';
 
-// 开发模式：设置为 true 时跳过后端API调用，使用 mock 数据
-export const DEV_MODE_SKIP_BACKEND = false;
+// 开发模式：仅在 development 模式下且 VITE_USE_MOCK=true 时才跳过真实后端
+export const DEV_MODE_SKIP_BACKEND =
+  import.meta.env?.MODE === 'development' &&
+  import.meta.env?.VITE_USE_MOCK === 'true';
 
 // Token 存储键
 const TOKEN_KEY = 'dazzling_star_token';

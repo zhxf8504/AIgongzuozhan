@@ -73,7 +73,7 @@ interface NodeQueue {
   isProcessing: boolean;
 }
 
-export class TaskQueueManager {
+class TaskQueueManager {
   // 按节点ID分组的队列
   private nodeQueues: Map<string, NodeQueue> = new Map();
   // 全局队列（用于没有nodeId的任务）
@@ -340,27 +340,17 @@ export class TaskQueueManager {
    * 获取任务状态
    */
   getTaskStatus(taskId: string): TaskStatus | null {
-    // 在全局队列中查找
-    const queuedTask = this.globalQueue.queue.find(t => t.id === taskId);
+    // 在队列中查找
+    const queuedTask = this.queue.find(t => t.id === taskId);
     if (queuedTask) return queuedTask.status;
 
-    const runningTask = this.globalQueue.runningTasks.get(taskId);
+    // 在运行队列中查找
+    const runningTask = this.runningTasks.get(taskId);
     if (runningTask) return runningTask.status;
 
-    const completedTask = this.globalQueue.completedTasks.find(t => t.id === taskId);
+    // 在完成队列中查找
+    const completedTask = this.completedTasks.find(t => t.id === taskId);
     if (completedTask) return completedTask.status;
-
-    // 在节点队列中查找
-    for (const nodeQueue of this.nodeQueues.values()) {
-      const nodeQueuedTask = nodeQueue.queue.find(t => t.id === taskId);
-      if (nodeQueuedTask) return nodeQueuedTask.status;
-
-      const nodeRunningTask = nodeQueue.runningTasks.get(taskId);
-      if (nodeRunningTask) return nodeRunningTask.status;
-
-      const nodeCompletedTask = nodeQueue.completedTasks.find(t => t.id === taskId);
-      if (nodeCompletedTask) return nodeCompletedTask.status;
-    }
 
     return null;
   }

@@ -1,148 +1,200 @@
 /**
- * 微影物语AI短剧工作站 - 统一API服务适配器
- * v3.6.1 更新：添加300ms防抖，减少请求频率，避免429错误
+ * 炫彩智星AI短剧工作站 - 统一API服务适配器
  * 整合了:
  * 1. OpenAPI 规范 (gemini-3-pro-image-preview)
  * 2. 自动 Base64 提取与转换
  * 3. 运行环境自适应 (开发模式支持)
  * 4. 多种响应格式兼容
- * 5. 防抖机制（图片生成300ms，视频生成300ms）
  */
 
+import { resolveProviderRuntimeConfig, EngineName } from './apiConfig';
 import { safeLog, safeError } from './errorHandler';
-import { aiRouter } from './aiEngineRouter';
+
+// 定义 API 响应的基础结构（兼容小驼峰和下划线命名）
+interface GeminiResponse {
+  candidates: Array<{
+    content: {
+      parts: Array<{
+        text?: string;
+        // 标准格式（可能是小驼峰或下划线）
+        inlineData?: {
+          mimeType?: string;
+          mime_type?: string;
+          data: string;
+        };
+        inline_data?: {
+          mimeType?: string;
+          mime_type?: string;
+          data: string;
+        };
+        // 直接字段格式
+        data?: string;
+        mimeType?: string;
+        mime_type?: string;
+        // 其他可能的字段（用于识别但不处理）
+        thoughtSignature?: string;
+        [key: string]: any; // 允许其他未知字段
+      }>;
+    };
+    // 顶层图片字段（兼容两种命名）
+    generatedImage?: {
+      data: string;
+      mimeType?: string;
+      mime_type?: string;
+    };
+    generated_image?: {
+      data: string;
+      mimeType?: string;
+      mime_type?: string;
+    };
+  }>;
+}
 
 export interface ImageGenerationOptions {
   aspectRatio?: '9:16' | '16:9' | '1:1';
+  provider?: EngineName;
   model?: string;
 }
 
 export interface VideoGenerationOptions {
   aspectRatio?: '9:16' | '16:9' | '1:1';
   imageUrl?: string;
+  provider?: EngineName;
   model?: string;
 }
 
-// v3.6.1 防抖Map（按taskId存储定时器）
-const imageDebounceMap = new Map<string, NodeJS.Timeout>();
-const videoDebounceMap = new Map<string, NodeJS.Timeout>();
-
 export class UnifiedAIService {
   /**
-   * v3.6.1 生成图片 - 添加300ms防抖
-   * @param prompt 提示词
-   * @param options 生成选项
-   * @param taskId 任务ID（用于防抖去重）
+   * 生成图片 - 专门针对 Gemini 3 Pro 优化
    */
   static async generateImage(
     prompt: string,
-    options: ImageGenerationOptions = {},
-    taskId?: string
+    options: ImageGenerationOptions = {}
   ): Promise<string | null> {
+    const providerId = options.provider || 'kegeai';
     const model = options.model || 'gemini-3-pro-image-preview';
-    // v3.6.1 改进：如果没传taskId，使用时间戳+随机数保证唯一性
-    const dedupeKey = taskId || `default_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    const config = resolveProviderRuntimeConfig(providerId);
 
-    // 返回一个Promise，延迟300ms后执行
-    return new Promise((resolve, reject) => {
-      // 清除该taskId之前的定时器（如果用户快速连点，取消前面的请求）
-      const existingTimer = imageDebounceMap.get(dedupeKey);
-      if (existingTimer) {
-        clearTimeout(existingTimer);
-        safeLog(`[UnifiedAI v3.6.1] 取消前一个图片生成请求: ${dedupeKey}`);
+    safeLog(`[UnifiedAI] 生成图片 (${model}): ${prompt.substring(0, 50)}...`);
+
+    // 构建符合 OpenAPI 规范的请求体（移除 role 和 imageSize）
+    const payload = {
+      contents: [
+        {
+          parts: [{ text: prompt }]
+        }
+      ],
+      generationConfig: {
+        responseModalities: ['TEXT', 'IMAGE'],
+        imageConfig: {
+          aspectRatio: options.aspectRatio || '16:9'
+        }
+      }
+    };
+
+    try {
+      // 使用 URL query 参数传递 API Key（符合 KegeAI 官方规范）
+      const url = `${config.baseURL}/v1beta/models/${model}:generateContent?key=${config.apiKey}`;
+
+      console.log('[UnifiedAI] 请求 URL:', url.replace(/key=[^&]+/, 'key=***REDACTED***'));
+      console.log('[UnifiedAI] 请求 Body:', JSON.stringify(payload, null, 2));
+
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+          // 不使用 Authorization header，API key 在 URL 参数中
+        },
+        body: JSON.stringify(payload)
+      });
+
+      if (!response.ok) {
+        const error = await response.text();
+        safeError('[UnifiedAI] API 错误:', error);
+        throw new Error(`HTTP 错误: ${response.status}`);
       }
 
-      // 设置300ms防抖
-      const timer = setTimeout(async () => {
-        try {
-          safeLog(`[UnifiedAI v3.6.1] 生成图片 (${model}): ${prompt.substring(0, 50)}...`);
+      const json: GeminiResponse = await response.json();
 
-          const result = await aiRouter.generateImage(model as any, {
-            prompt,
-            aspectRatio: options.aspectRatio || '16:9',
-            numberOfImages: 1
-          });
+      console.log('[UnifiedAI] API 完整响应:', JSON.stringify(json, null, 2));
 
-          if (result) {
-            safeLog('[UnifiedAI v3.6.1] 图片生成成功');
-            resolve(result);
-          } else {
-            safeError('[UnifiedAI v3.6.1] 响应成功但未找到图片数据');
-            resolve(null);
-          }
+      // 提取图片数据（支持多种格式）
+      const imageData = this.extractImageData(json);
 
-          // 清理Map
-          imageDebounceMap.delete(dedupeKey);
-        } catch (error) {
-          safeError('[UnifiedAI v3.6.1] 请求失败:', error);
-          imageDebounceMap.delete(dedupeKey);
-          reject(error);
-        }
-      }, 300);
+      if (imageData) {
+        safeLog('[UnifiedAI] 图片生成成功');
+        return imageData;
+      }
 
-      // 保存定时器
-      imageDebounceMap.set(dedupeKey, timer);
-    });
+      safeError('[UnifiedAI] 响应成功但未找到图片数据');
+      console.error('[UnifiedAI] 完整响应结构:', JSON.stringify(json, null, 2));
+      return null;
+    } catch (error) {
+      safeError('[UnifiedAI] 请求失败:', error);
+      throw error;
+    }
   }
 
+  /**
+   * 从 Gemini 响应中提取图片数据
+   * 使用"搜索法"：主动寻找包含图片数据的字段
+   */
+  private static extractImageData(json: GeminiResponse): string | null {
+    if (!json.candidates || !json.candidates[0] || !json.candidates[0].content) {
+      return null;
+    }
+
+    const parts = json.candidates[0].content.parts;
+    console.log('[UnifiedAI] 找到 parts:', parts);
+    console.log('[UnifiedAI] parts 数量:', parts?.length);
+
+    // 搜索法：遍历所有 parts，主动寻找图片数据
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i] as any; // 使用 any 以支持不同的命名格式
+      console.log(`[UnifiedAI] 检查 part[${i}]:`, Object.keys(part));
+
+      // 方式1: 标准的 inlineData/inline_data 格式（兼容小驼峰和下划线）
+      const inlineData = part.inlineData || part.inline_data;
+      if (inlineData && inlineData.data) {
+        console.log(`[UnifiedAI] ✓ 找到图片 (inlineData, part[${i}])`);
+        const mimeType = inlineData.mimeType || inlineData.mime_type || 'image/png';
+        return `data:${mimeType};base64,${inlineData.data}`;
+      }
+
+      // 方式2: 直接的 data 字段（必须是长字符串且有对应的 mimeType）
+      const mimeType = part.mimeType || part.mime_type;
+      if (part.data && typeof part.data === 'string' && part.data.length > 100 && mimeType) {
+        console.log(`[UnifiedAI] ✓ 找到图片 (data + mimeType, part[${i}])`);
+        return `data:${mimeType};base64,${part.data}`;
+      }
+    }
+
+    // 检查顶层的 generatedImage 字段（兼容小驼峰和下划线）
+    const generatedImage = (json.candidates[0] as any).generatedImage ||
+                          (json.candidates[0] as any).generated_image;
+    if (generatedImage && generatedImage.data) {
+      console.log('[UnifiedAI] ✓ 找到图片 (generatedImage)');
+      const mimeType = generatedImage.mimeType || generatedImage.mime_type || 'image/png';
+      return `data:${mimeType};base64,${generatedImage.data}`;
+    }
+
+    return null;
+  }
 
   /**
-   * v3.6.1 视频生成调用 - 添加300ms防抖
-   * @param prompt 提示词
-   * @param options 生成选项
-   * @param taskId 任务ID（用于防抖去重）
+   * 视频生成调用（预留接口，对接 MiniMax 或 Pollo）
    */
   static async generateVideo(
     prompt: string,
-    options: VideoGenerationOptions = {},
-    taskId?: string
+    options: VideoGenerationOptions = {}
   ): Promise<string | null> {
-    const model = options.model || 'veo-3.1-fast-generate-preview';
-    // v3.6.1 改进：如果没传taskId，使用时间戳+随机数保证唯一性
-    const dedupeKey = taskId || `default_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    const providerId = options.provider || 'minimax';
 
-    // 返回一个Promise，延迟300ms后执行
-    return new Promise((resolve, reject) => {
-      // 清除该taskId之前的定时器（如果用户快速连点，取消前面的请求）
-      const existingTimer = videoDebounceMap.get(dedupeKey);
-      if (existingTimer) {
-        clearTimeout(existingTimer);
-        safeLog(`[UnifiedAI v3.6.1] 取消前一个视频生成请求: ${dedupeKey}`);
-      }
+    safeLog(`[UnifiedAI] 生成视频 (${providerId}): ${prompt.substring(0, 50)}...`);
 
-      // 设置300ms防抖
-      const timer = setTimeout(async () => {
-        try {
-          safeLog(`[UnifiedAI v3.6.1] 生成视频 (${model}): ${prompt.substring(0, 50)}...`);
+    // TODO: 实现视频生成逻辑
+    console.log('[UnifiedAI] 执行视频生成逻辑...', { prompt, options });
 
-          const result = await aiRouter.generateVideo(model as any, {
-            prompt,
-            imageUrl: options.imageUrl,
-            aspectRatio: options.aspectRatio || '16:9',
-            resolution: '1080p',
-            duration: 6
-          });
-
-          if (result) {
-            safeLog('[UnifiedAI v3.6.1] 视频生成成功');
-            resolve(result);
-          } else {
-            safeError('[UnifiedAI v3.6.1] 响应成功但未找到视频数据');
-            resolve(null);
-          }
-
-          // 清理Map
-          videoDebounceMap.delete(dedupeKey);
-        } catch (error) {
-          safeError('[UnifiedAI v3.6.1] 请求失败:', error);
-          videoDebounceMap.delete(dedupeKey);
-          reject(error);
-        }
-      }, 300);
-
-      // 保存定时器
-      videoDebounceMap.set(dedupeKey, timer);
-    });
+    return null;
   }
-
 }

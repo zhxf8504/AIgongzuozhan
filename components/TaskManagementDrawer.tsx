@@ -124,7 +124,7 @@ export const TaskManagementDrawer: React.FC<TaskManagementDrawerProps> = ({ isOp
 
   // 渲染状态标签
   const renderStatusBadge = useCallback((status: TaskStatus) => {
-    const statusConfig: Record<TaskStatus, { icon: React.ForwardRefExoticComponent<any>; text: string; bgColor: string; textColor: string; spin?: boolean }> = {
+    const statusConfig = {
       queued: { icon: Clock, text: '排队中', bgColor: 'bg-yellow-500/20', textColor: 'text-yellow-400' },
       submitted: { icon: Send, text: '已提交', bgColor: 'bg-blue-500/20', textColor: 'text-blue-400' },
       running: { icon: Loader2, text: '运行中', bgColor: 'bg-blue-500/20', textColor: 'text-blue-400', spin: true },

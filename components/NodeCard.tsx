@@ -18,6 +18,7 @@ import {
   BookmarkPlus,
   Bookmark,
   Upload,
+  AlertTriangle,
   Film,
   ChevronDown,
   ChevronUp,
@@ -68,8 +69,11 @@ interface NodeCardProps {
   onEndConnection: () => void;
   allNodes: NodeData[];
   connections: Connection[]; // ✨ 新增：所有连接数据，用于获取 imageIndex
-  onConsumePoints: (amount: number, description?: string) => Promise<boolean>;
+  // v4.5：consume 成功返回 recordId（用于成功结算 settle / 失败兜底退点绑定），失败返回 null
+  onConsumePoints: (amount: number, description?: string) => Promise<number | null>;
   onRefundPoints: (amount: number, description?: string) => Promise<void>;
+  // v4.5：图片生成成功后标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+  onSettlePoints?: (consumeRecordId: number) => Promise<void>;
   onBatchAddNodes?: (characters: any[], scenes: any[], basePos: {x: number, y: number}) => void;
   onContextMenu: (e: React.MouseEvent, nodeId: string) => void;
   onImageClick: (imageUrl: string) => void;
@@ -178,6 +182,35 @@ const EditPromptButton: React.FC<{
       </svg>
       编辑提示词
     </button>
+  );
+};
+
+// 退点失败徽标组件
+const RefundFailureBadge: React.FC<{
+  nodeId: string;
+  onRetryRefund: (nodeId: string, amount: number) => void;
+  amount?: number;
+  errorMessage?: string;
+}> = ({ nodeId, onRetryRefund, amount, errorMessage }) => {
+  const handleRetry = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (amount && amount > 0) {
+      onRetryRefund(nodeId, amount);
+    }
+  };
+
+  return (
+    <div className="flex items-center gap-1 bg-red-500/20 border border-red-500/40 rounded px-1.5 py-0.5">
+      <AlertTriangle size={10} className="text-red-400" />
+      <span className="text-[9px] text-red-400 font-medium">退点失败</span>
+      <button
+        onClick={handleRetry}
+        className="text-[9px] text-red-300 hover:text-white underline ml-0.5"
+        title={errorMessage || '点击重试退点'}
+      >
+        重试
+      </button>
+    </div>
   );
 };
 
@@ -309,6 +342,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
   connections, // ✨ 新增：连接数据
   onConsumePoints,
   onRefundPoints,
+  onSettlePoints,
   onBatchAddNodes,
   onContextMenu,
   onImageClick,
@@ -411,6 +445,260 @@ const NodeCard: React.FC<NodeCardProps> = ({
     // const timer = setInterval(updateTaskStats, 2000);
     // return () => clearInterval(timer);
   }, [node.id, node.type]);
+
+  // ========== 任务轮询 useEffect（P1 #10 收尾修复） ==========
+  // 当节点有 taskId 且正在处理时，启动轮询
+  useEffect(() => {
+    const taskId = node.content?.taskId;
+    if (!taskId || !isProcessing) return;
+
+    const nodeType = node.type;
+    const isDetailView = nodeType === NodeType.DETAIL_REFINE;
+    const isMultiView = nodeType === NodeType.MULTI_ANGLE;
+    const isSeedance = nodeType === NodeType.ZIYOU_VIDEO;
+
+    if (!isDetailView && !isMultiView && !isSeedance) return;
+
+    // 根据节点类型确定轮询间隔
+    const pollIntervalMs = isSeedance ? 10000 : 120000; // Seedance 10s, 其他 2min
+    const maxWaitMs = isSeedance ? 900 * 1000 : 600 * 1000; // Seedance 15min, 其他 10min
+    const pollStartTime = Date.now();
+
+    const pollTaskStatus = async () => {
+      // 组件已卸载，清理定时器并退出
+      if (!isMountedRef.current) {
+        clearInterval(pollTimer);
+        return;
+      }
+
+      // 超时检查
+      if (Date.now() - pollStartTime > maxWaitMs) {
+        clearInterval(pollTimer);
+        console.warn(`[轮询] ${nodeType} 等待超时（${maxWaitMs / 1000}秒），停止轮询`);
+        if (isSeedance) {
+          onUpdateContent({
+            ...node.content,
+            status: 'timeout',
+            errorMessage: `生成超时（已等待15分钟）\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。\n任务ID: ${taskId}`,
+            taskId,
+          });
+          setIsProcessing(false);
+          alert(`⏱️ 生成超时（15分钟）\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。\n任务ID: ${taskId}`);
+        }
+        return;
+      }
+
+      try {
+        let statusResponse;
+        let task;
+
+        if (isSeedance) {
+          // Seedance 使用 /api/proxy/runninghub/query
+          const token = localStorage.getItem('dazzling_star_token');
+          statusResponse = await fetch('/api/proxy/runninghub/query', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ taskId }),
+          });
+          if (!statusResponse.ok) return;
+          task = await statusResponse.json();
+          console.log(`📊 [Seedance 2.0 真人模型] 状态:`, task.status);
+
+          if (task.status === 'SUCCESS' && task.results && task.results.length > 0) {
+            clearInterval(pollTimer);
+            const videoResult = task.results.find((r: any) => r.outputType === 'mp4') || task.results[0];
+            const videoUrl = videoResult.url;
+            onUpdateContent({ ...node.content, videos: [{ url: videoUrl, prompt: '' }], status: 'completed', taskId });
+            console.log('✅ [Seedance 2.0 真人模型] 完成:', taskId);
+
+            if (videoUrl) {
+              autoSaveGeneratedMedia({
+                mediaUrl: videoUrl,
+                mediaType: 'video',
+                nodeType: node.type,
+                nodeId: node.id,
+              }).catch(() => {});
+            }
+
+            setIsProcessing(false);
+          } else if (task.status === 'FAILED') {
+            clearInterval(pollTimer);
+            if (refundedRef.current) {
+              console.log('[RH 轮询] 已退点过，跳过');
+              setIsProcessing(false);
+              return;
+            }
+            refundedRef.current = true;
+
+            const rawErrMsg = task.errorMessage || task.message || task.error || '真人模型生成失败';
+            let userFriendlyMsg = rawErrMsg;
+            let suggestedActions = '';
+
+            if (rawErrMsg.includes('image') || rawErrMsg.includes('picture') || rawErrMsg.includes('图片') || rawErrMsg.includes('load')) {
+              suggestedActions = '\n\n建议：\n1. 检查参考图片是否为有效格式（JPG/PNG）\n2. 尝试更换图片或使用其他图片源节点\n3. 检查图片URL是否可访问';
+            } else if (rawErrMsg.includes('timeout') || rawErrMsg.includes('timeout')) {
+              suggestedActions = '\n\n建议：\n1. 网络不稳定导致请求超时\n2. RunningHub 服务响应缓慢\n3. 请稍后重试';
+            } else if (rawErrMsg.includes('model') || rawErrMsg.includes('workflow') || rawErrMsg.includes('节点')) {
+              suggestedActions = '\n\n建议：\n1. 当前工作流或模型可能配置异常\n2. 尝试切换不同的模型或分辨率\n3. 联系管理员检查工作流配置';
+            } else if (rawErrMsg.includes('quota') || rawErrMsg.includes('limit') || rawErrMsg.includes('超出') || rawErrMsg.includes('balance')) {
+              suggestedActions = '\n\n建议：\n1. RunningHub API 额度不足\n2. 检查单次请求限制\n3. 联系管理员充值或更换 API Key';
+            } else if (rawErrMsg.includes('auth') || rawErrMsg.includes('token') || rawErrMsg.includes('key') || rawErrMsg.includes('permission')) {
+              suggestedActions = '\n\n建议：\n1. RunningHub API Key 可能已过期或失效\n2. 检查 token 配置\n3. 联系管理员重新配置';
+            } else if (rawErrMsg.includes('video') || rawErrMsg.includes('video')) {
+              suggestedActions = '\n\n建议：\n1. 参考视频格式可能不兼容\n2. 尝试移除参考视频单独测试\n3. 检查视频文件大小是否超限';
+            }
+
+            const detailedMessage = suggestedActions ? `${userFriendlyMsg}${suggestedActions}` : userFriendlyMsg;
+            onUpdateContent({
+              ...node.content,
+              status: 'failed',
+              errorMessage: detailedMessage,
+              taskId,
+            });
+            console.error(`❌ [Seedance 2.0 真人模型] 失败:`, rawErrMsg);
+
+            try {
+              const refundToken = localStorage.getItem('dazzling_star_token');
+              const seedancePoints = PRICE_TABLE[nodeType] || 400;
+              const refundResp = await fetch('/api/runninghub/request-refund', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${refundToken}` },
+                body: JSON.stringify({ taskId, pointsCost: seedancePoints, failReason: rawErrMsg }),
+              });
+              const refundResult = await refundResp.json();
+              if (refundResult.refunded) {
+                console.log('✅ [Seedance 2.0 真人模型] 退点成功:', refundResult.message);
+              } else {
+                console.log('[Seedance 2.0 真人模型] 退点结果:', refundResult.message);
+              }
+            } catch (refundErr) {
+              console.error('❌ [Seedance 2.0 真人模型] 退点请求失败:', refundErr);
+            }
+
+            setIsProcessing(false);
+          }
+        } else {
+          // DETAIL_REFINE / MULTI_ANGLE 使用 /api/render-tasks/:taskId
+          const token = localStorage.getItem('dazzling_star_token');
+          statusResponse = await fetch(`/api/render-tasks/${taskId}`, {
+            headers: { 'Authorization': `Bearer ${token}` },
+          });
+
+          if (!statusResponse.ok) {
+            throw new Error('获取任务状态失败');
+          }
+
+          task = await statusResponse.json();
+          console.log(`📊 [${nodeType === NodeType.DETAIL_REFINE ? '细节重绘' : '多角度'}] 任务状态:`, task.status, '进度:', task.progress);
+
+          // 更新进度
+          onUpdateContent({
+            ...node.content,
+            status: task.status,
+            progress: task.progress || 0,
+            taskId,
+            inputImage: node.content.inputImage,
+          });
+
+          // 任务完成
+          if (task.status === 'succeeded' && task.outputUrl) {
+            clearInterval(pollTimer);
+            onUpdateContent({
+              ...node.content,
+              outputImage: task.outputUrl,
+              status: 'completed',
+              taskId,
+              inputImage: node.content.inputImage,
+            });
+
+            const completionMsg = nodeType === NodeType.DETAIL_REFINE ? '细节重绘完成' : '多角度调整完成';
+            console.log('✅', completionMsg, ':', task.outputUrl);
+
+            // 自动保存生成后的图片到服务器
+            if (task.outputUrl) {
+              autoSaveGeneratedMedia({
+                mediaUrl: task.outputUrl,
+                mediaType: 'image',
+                nodeType: node.type,
+                nodeId: node.id,
+              }).catch(() => {});
+            }
+
+            setIsProcessing(false);
+          }
+
+          // 任务失败
+          if (task.status === 'failed') {
+            clearInterval(pollTimer);
+            onUpdateContent({
+              ...node.content,
+              status: 'failed',
+              errorMessage: task.errorMessage || (nodeType === NodeType.DETAIL_REFINE ? '渲染失败' : '多角度调整失败'),
+              taskId,
+              inputImage: node.content.inputImage,
+            });
+
+            const errorMsg = nodeType === NodeType.DETAIL_REFINE ? '细节重绘失败' : '多角度调整失败';
+            console.error(`❌ ${errorMsg}:`, task.errorMessage);
+
+            // 退回点数（通过后端验证，带守卫防重复）
+            try {
+              if (!refundedRef.current) {
+                refundedRef.current = true;
+
+                const pointsCost = nodeType === NodeType.DETAIL_REFINE
+                  ? PRICE_TABLE[NodeType.DETAIL_REFINE] || 200
+                  : PRICE_TABLE[NodeType.MULTI_ANGLE] || 200;
+
+                const refundToken = localStorage.getItem('dazzling_star_token');
+                const refundResp = await fetch('/api/runninghub/request-refund', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${refundToken}` },
+                  body: JSON.stringify({
+                    taskId,
+                    pointsCost: pointsCostRef.current || pointsCost,
+                    failReason: task.errorMessage,
+                  }),
+                });
+                const refundResult = await refundResp.json();
+                if (refundResult.refunded) {
+                  console.log(`✅ [${nodeType === NodeType.DETAIL_REFINE ? '细节重绘' : '多角度'}] 退点成功:`, refundResult.message);
+                } else {
+                  console.log(`[${nodeType === NodeType.DETAIL_REFINE ? '细节重绘' : '多角度'}] 退点结果:`, refundResult.message);
+                }
+              } else {
+                console.log(`[${nodeType === NodeType.DETAIL_REFINE ? '细节重绘' : '多角度'}] 已退点过，跳过`);
+              }
+            } catch (refundErr) {
+              console.error(`❌ [${nodeType === NodeType.DETAIL_REFINE ? '细节重绘' : '多角度'}] 退点请求失败:`, refundErr);
+            }
+
+            setIsProcessing(false);
+          }
+
+          // 任务取消
+          if (task.status === 'cancelled') {
+            clearInterval(pollTimer);
+            setIsProcessing(false);
+          }
+        }
+      } catch (pollError) {
+        console.error(`轮询任务状态失败:`, pollError);
+        // 继续轮询
+      }
+    };
+
+    // 立即执行一次
+    pollTaskStatus();
+
+    // 设置轮询定时器
+    const pollTimer = setInterval(pollTaskStatus, pollIntervalMs);
+
+    // cleanup: 组件卸载或依赖变化时清理
+    return () => {
+      clearInterval(pollTimer);
+    };
+  }, [node.id, node.content?.taskId, isProcessing, node.type]);
 
   // 模板管理状态
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
@@ -669,11 +957,12 @@ const NodeCard: React.FC<NodeCardProps> = ({
           setExpandGridCellIndex(null);
           return;
         }
+        consumeRecordIdRef.current = success;
 
         // 获取当前分镜节点的完整图片
         const fullStoryboardImage = node.content.image;
         if (!fullStoryboardImage) {
-          alert('分镜节点还没有生成图片,无法展开');
+          alert('分镜节点还没有生成图片，无法展开。\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。');
           setShowPromptEditor(false);
           setExpandGridCellIndex(null);
           return;
@@ -754,19 +1043,23 @@ const NodeCard: React.FC<NodeCardProps> = ({
               // ✅ 异步更新展开面板的图片
               onUpdateExpandPanelImage(panelId, expandedImage);
               console.log('✅ 展开面板图片已更新');
+              // 生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+              if (onSettlePoints && consumeRecordIdRef.current) {
+                onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+              }
             } else {
               console.error('❌ AI生成失败，图片为空');
-              alert('图片生成失败，请重试');
+              alert('分镜展开失败：图片生成为空。\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。');
             }
           } catch (asyncError) {
             console.error('异步生成图片失败:', asyncError);
-            alert('图片生成失败,请重试');
+            alert('分镜展开失败。\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。');
           }
         })(); // 立即执行异步函数
 
       } catch (error) {
         console.error('分镜展开失败:', error);
-        alert('分镜展开失败,请重试');
+        alert('分镜展开失败。\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。');
         setExpandGridCellIndex(null);
       }
       return;
@@ -1147,6 +1440,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
   const sd2PollActiveRef = useRef(false);
   const refundedRef = useRef(false);
   const pointsCostRef = useRef(0);
+  // v4.5：保存本次 consume 流水 id（用于成功 settle / 兜底退点绑定），避免闭包拿到旧 content
+  const consumeRecordIdRef = useRef<number | null>(null);
   const taskIdRef = useRef('');
   useEffect(() => {
     if (
@@ -1183,11 +1478,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
         clearInterval(resumeInterval);
         if (isSD2) {
           sd2PollActiveRef.current = false;
-          const errMsg = `SD2 生成超时（已等待15分钟）\n点数未退回，请联系管理员处理。\n任务ID: ${taskId}`;
+          const errMsg = `SD2 生成超时（已等待15分钟）\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。\n任务ID: ${taskId}`;
           onUpdateContent({ ...node.content, status: 'timeout', errorMessage: errMsg, taskId });
         } else {
           ziyouPollActiveRef.current = false;
-          const errMsg = `RunningHub 生成超时（已等待15分钟）\n点数未退回，请联系管理员处理。\n任务ID: ${taskId}`;
+          const errMsg = `RunningHub 生成超时（已等待15分钟）\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。\n任务ID: ${taskId}`;
           onUpdateContent({ ...node.content, status: 'timeout', errorMessage: errMsg, taskId });
         }
         return;
@@ -1328,10 +1623,31 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
             // 调用后端验证并退点（通过 taskId 去重）
             const refundAmount = pointsCostRef.current || node.content.pointsCost || pointsCost;
-            const errMsg = `${rhErrMsg}${rhSuggestedActions}\n\n已退回 ${refundAmount} 点`;
+            const errMsg = `${rhErrMsg}${rhSuggestedActions}`;
             onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
-            await onRefundPoints(refundAmount, `真人模型视频生成失败退回（${runResolution}，${duration}秒）`, taskId);
-            alert(`🎬 真人模型生成失败（页面刷新后恢复轮询检测到）\n已退回 ${refundAmount} 点\n\n错误详情：\n${rhErrMsg}${rhSuggestedActions}`);
+            try {
+              const refundResp = await fetch('/api/runninghub/request-refund', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Authorization': `Bearer ${localStorage.getItem('dazzling_star_token')}`,
+                },
+                body: JSON.stringify({
+                  taskId,
+                  pointsCost: refundAmount,
+                  failReason: rhErrMsg,
+                }),
+              });
+              const refundData = await refundResp.json();
+              if (refundData.success && refundData.refunded) {
+                alert(`🎬 真人模型生成失败（页面刷新后恢复轮询检测到）\n已退回 ${refundAmount} 点\n\n错误详情：\n${errMsg}`);
+              } else {
+                alert(`🎬 真人模型生成失败\n\n${refundData.message || '点数未退回'}\n\n错误详情：\n${errMsg}`);
+              }
+            } catch (refundErr) {
+              console.error('[RH 恢复轮询] 退点请求失败:', refundErr);
+              alert(`🎬 真人模型生成失败\n退点请求失败，请联系管理员\n任务ID: ${taskId}\n\n错误详情：\n${errMsg}`);
+            }
           }
         }
 
@@ -1391,17 +1707,19 @@ const NodeCard: React.FC<NodeCardProps> = ({
         // 扣除点数（动态价格）
         console.log('💰 [NodeCard] 准备扣除点数...');
         const imagePoints = await getDynamicPrice('gpt-image-2');
-        const success = await onConsumePoints(imagePoints, `生成${node.type === NodeType.CHARACTER ? '角色' : node.type === NodeType.ITEM ? '物品' : '场景'}图片`);
-        if (!success) {
+        const consumeRecordId = await onConsumePoints(imagePoints, `生成${node.type === NodeType.CHARACTER ? '角色' : node.type === NodeType.ITEM ? '物品' : '场景'}图片`);
+        if (!consumeRecordId) {
           console.log('❌ [NodeCard] 点数不足或扣除失败，停止操作');
           return;
         }
-        console.log('✅ [NodeCard] 点数扣除成功');
+        console.log('✅ [NodeCard] 点数扣除成功，consumeRecordId:', consumeRecordId);
+        consumeRecordIdRef.current = consumeRecordId;
 
-        // 保存 pointsCost 到 node.content，防止退点时金额错误
+        // 保存 pointsCost 与 consumeRecordId 到 node.content，便于结算/兜底退点绑定
         onUpdateContent({
           ...node.content,
           pointsCost: imagePoints,
+          consumeRecordId,
         });
 
         let finalPrompt = '';
@@ -1409,25 +1727,19 @@ const NodeCard: React.FC<NodeCardProps> = ({
         let aspectRatio = '16:9';
 
         if (node.type === NodeType.ITEM) {
-          // 物品节点：使用固定提示词模板
+          // 物品节点：调用 generateImagePrompt，支持风格化产品图生成
           const itemDesc = node.content.description || node.content.name || '产品';
-          finalPrompt = `帮我生成图片：1. 中央区域（主视图）：
-画面中央并排展示该角色的标准三视图，包含正视图、侧视图、背视图/俯视图（根据产品类型选择，默认为背视图以匹配参考图），比例精准。产品外观特征：${itemDesc}。
+          const itemStyle = node.content.style || '';
+          console.log('📦 [NodeCard] 物品节点 - 描述:', itemDesc || '(空)');
+          console.log('🎨 [NodeCard] 物品节点 - 风格:', itemStyle || '(未选择)');
 
-2. 左上角（材质与配色板）：
-带有视觉引导感，展示该角色的 4 个核心 PBR 材质球与配色。
+          console.log('🔄 [NodeCard] 调用 generateImagePrompt (item类型)...');
+          finalPrompt = await generateImagePrompt(itemDesc, 'item', itemStyle);
+          console.log('✅ [NodeCard] 物品提示词生成完成');
+          console.log('📝 [NodeCard] 最终提示词:', finalPrompt);
 
-3. 右上角或侧边（零部件拆解）：
-展示该角色的核心组件或可拆卸配件的爆炸图/独立图。
-
-4. 右下角（状态变化/局部特写）：
-呈 2x3 网格排版的 6 个独立方框，展示角色的不同工作状态或局部细节特写。
-
-渲染与画质：
-3D次世代写实渲染，高精度工业级模型，物理真实渲染（PBR），光影干净均匀，工作室影棚打光（Studio lighting），硬核工业设计蓝图排版风格，8K超高分辨率，细节拉满。`;
           model = node.content.model || 'gpt-image-2';
           aspectRatio = node.content.aspectRatio || '16:9';
-          console.log('📦 [NodeCard] 物品节点 - 使用固定提示词模板');
         } else if (node.type === NodeType.SCENE) {
           // 场景节点：智能判断多视角 vs 单视角
           const userPrompt = node.content.prompt || '';
@@ -1549,13 +1861,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
             console.error('❌ [NodeCard] 记录生成历史失败:', err);
           }
         } else {
-          console.error('❌ [NodeCard] 图片生成失败，image 为 null，退回点数');
-          try {
-            const refundAmount = node.content.pointsCost || 200;
-            await onRefundPoints(refundAmount, `生图失败退回点数 - ${node.type === NodeType.CHARACTER ? '角色' : node.type === NodeType.ITEM ? '物品' : '场景'}`);
-          } catch (err) {
-            console.error('❌ [NodeCard] 点数退回失败:', err);
-          }
+          // v4.5：图片生成失败不再前端主动退点（/api/points/refund 已停用）。
+          // 改由后端 OrphanConsumeRefundChecker 兜底：扣点后 15 分钟内未成功结算(settle)
+          // 即由系统自动退还，前端只需弹窗告知用户。
+          console.error('❌ [NodeCard] 图片生成失败，image 为 null，等待后端兜底退点');
+          alert('图片生成失败。您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。');
         }
 
         // 只更新图片，保留用户在"编辑提示词"中输入的原始内容
@@ -1569,6 +1879,10 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         // 自动保存生成的图片到服务器
         if (image) {
+          // v4.5：生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+          if (onSettlePoints && consumeRecordIdRef.current) {
+            onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+          }
           autoSaveGeneratedMedia({
             mediaUrl: image,
             mediaType: 'image',
@@ -1633,13 +1947,15 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         // 扣除点数（动态价格）
         const storyboardPoints = await getDynamicPrice('gpt-image-2');
-        const success = await onConsumePoints(storyboardPoints, '生成分镜');
-        if (!success) return;
+        const storyboardConsumeRecordId = await onConsumePoints(storyboardPoints, '生成分镜');
+        if (!storyboardConsumeRecordId) return;
+        consumeRecordIdRef.current = storyboardConsumeRecordId;
 
-        // 保存 pointsCost 到 node.content
+        // 保存 pointsCost 与 consumeRecordId 到 node.content
         onUpdateContent({
           ...node.content,
           pointsCost: storyboardPoints,
+          consumeRecordId: storyboardConsumeRecordId,
           status: 'processing',
         });
 
@@ -1689,13 +2005,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
             console.error('记录生成历史失败:', err);
           }
         } else {
-          console.error('❌ [NodeCard] 分镜图生成失败，退回点数');
-          try {
-            const refundAmount = node.content.pointsCost || 200;
-            await onRefundPoints(refundAmount, '生图失败退回点数 - 分镜');
-          } catch (err) {
-            console.error('❌ [NodeCard] 点数退回失败:', err);
-          }
+          // v4.5：分镜图生成失败不再前端主动退点，改由后端兜底扫描器 15 分钟内自动退还
+          console.error('❌ [NodeCard] 分镜图生成失败，等待后端兜底退点');
+          alert('图片生成失败。您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。');
         }
 
         // 🔧 保留其他字段，同时清除 progressInfo 避免 finally 块覆盖
@@ -1709,6 +2021,10 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         // 自动保存生成的分镜图片到服务器
         if (storyboardImage) {
+          // v4.5：生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+          if (onSettlePoints && consumeRecordIdRef.current) {
+            onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+          }
           autoSaveGeneratedMedia({
             mediaUrl: storyboardImage,
             mediaType: 'image',
@@ -1832,8 +2148,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         // 消耗点数（动态价格）
         const superResPoints = await getDynamicPrice('super_res');
-        const success = await onConsumePoints(superResPoints, `清晰度提升${inputImages.length}张图片`);
-        if (!success) return;
+        const superResConsumeRecordId = await onConsumePoints(superResPoints, `清晰度提升${inputImages.length}张图片`);
+        if (!superResConsumeRecordId) return;
+        consumeRecordIdRef.current = superResConsumeRecordId;
 
         setIsProcessing(true);
 
@@ -1883,13 +2200,19 @@ const NodeCard: React.FC<NodeCardProps> = ({
             }
           }
 
+          // 生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+          if (onSettlePoints && consumeRecordIdRef.current) {
+            onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+          }
+
           if (upscaledImages.length < inputImages.length) {
             alert(`部分图片处理成功：${upscaledImages.length}/${inputImages.length}`);
           }
         } catch (err) {
           console.error("清晰度提升错误:", err);
           const errorMsg = err instanceof Error ? err.message : String(err);
-          alert(`清晰度提升失败: ${errorMsg}\n\n请查看控制台获取详细错误信息`);
+          // 失败不前端退点：consume 流水未结算，将由后端兜底扫描器在 15 分钟内自动退点
+          alert(`清晰度提升失败: ${errorMsg}\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。`);
         } finally {
           setIsProcessing(false);
         }
@@ -2029,8 +2352,15 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         // 扣除点数（动态价格）
         const detailRefinePoints = await getDynamicPrice('detail_refine');
-        const success = await onConsumePoints(detailRefinePoints, '细节重绘');
-        if (!success) return;
+        const detailConsumeRecordId = await onConsumePoints(detailRefinePoints, '细节重绘');
+        if (!detailConsumeRecordId) return;
+        consumeRecordIdRef.current = detailConsumeRecordId;
+
+        // 保存 pointsCost 到 node.content（供退点时使用）
+        onUpdateContent({
+          ...node.content,
+          pointsCost: detailRefinePoints,
+        });
 
         setIsProcessing(true);
 
@@ -2111,6 +2441,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 });
                 console.log('✅ 细节重绘完成:', task.outputUrl);
 
+                // 生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+                if (onSettlePoints && consumeRecordIdRef.current) {
+                  onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+                }
+
                 // 自动保存重绘后的图片到服务器
                 if (task.outputUrl) {
                   autoSaveGeneratedMedia({
@@ -2135,6 +2470,28 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   inputImage: inputImage
                 });
                 console.error('❌ 细节重绘失败:', task.errorMessage);
+                // 退回点数（通过后端验证，带守卫防重复）
+                try {
+                  if (!refundedRef.current) {
+                    refundedRef.current = true;
+                    const refundToken = localStorage.getItem('dazzling_star_token');
+                    const refundResp = await fetch('/api/runninghub/request-refund', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${refundToken}` },
+                      body: JSON.stringify({ taskId, pointsCost: pointsCostRef.current || detailRefinePoints, failReason: task.errorMessage })
+                    });
+                    const refundResult = await refundResp.json();
+                    if (refundResult.refunded) {
+                      console.log('✅ [细节重绘] 退点成功:', refundResult.message);
+                    } else {
+                      console.log('[细节重绘] 退点结果:', refundResult.message);
+                    }
+                  } else {
+                    console.log('[细节重绘] 已退点过，跳过');
+                  }
+                } catch (refundErr) {
+                  console.error('❌ [细节重绘] 退点请求失败:', refundErr);
+                }
                 setIsProcessing(false);
               }
 
@@ -2151,7 +2508,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         } catch (err) {
           console.error('细节重绘失败:', err);
-          alert(`细节重绘失败: ${err}`);
+          // 提交阶段失败（无 taskId，consume 未结算）：不前端退点，由后端兜底扫描器在 15 分钟内自动退点
+          alert(`细节重绘失败: ${err}\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。`);
           setIsProcessing(false);
         }
 
@@ -2193,8 +2551,15 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         // 扣除点数（动态价格）
         const multiAnglePoints = await getDynamicPrice('multi_angle');
-        const success = await onConsumePoints(multiAnglePoints, '多角度调整');
-        if (!success) return;
+        const multiAngleConsumeRecordId = await onConsumePoints(multiAnglePoints, '多角度调整');
+        if (!multiAngleConsumeRecordId) return;
+        consumeRecordIdRef.current = multiAngleConsumeRecordId;
+
+        // 保存 pointsCost 到 node.content（供退点时使用）
+        onUpdateContent({
+          ...node.content,
+          pointsCost: multiAnglePoints,
+        });
 
         setIsProcessing(true);
 
@@ -2272,6 +2637,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 });
                 console.log('✅ 多角度调整完成:', task.outputUrl);
 
+                // 生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+                if (onSettlePoints && consumeRecordIdRef.current) {
+                  onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+                }
+
                 // 自动保存多角度调整后的图片到服务器
                 if (task.outputUrl) {
                   autoSaveGeneratedMedia({
@@ -2295,6 +2665,28 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   inputImage: inputImage
                 });
                 console.error('❌ 多角度调整失败:', task.errorMessage);
+                // 退回点数（通过后端验证，带守卫防重复）
+                try {
+                  if (!refundedRef.current) {
+                    refundedRef.current = true;
+                    const refundToken = localStorage.getItem('dazzling_star_token');
+                    const refundResp = await fetch('/api/runninghub/request-refund', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${refundToken}` },
+                      body: JSON.stringify({ taskId, pointsCost: pointsCostRef.current || multiAnglePoints, failReason: task.errorMessage })
+                    });
+                    const refundResult = await refundResp.json();
+                    if (refundResult.refunded) {
+                      console.log('✅ [多角度] 退点成功:', refundResult.message);
+                    } else {
+                      console.log('[多角度] 退点结果:', refundResult.message);
+                    }
+                  } else {
+                    console.log('[多角度] 已退点过，跳过');
+                  }
+                } catch (refundErr) {
+                  console.error('❌ [多角度] 退点请求失败:', refundErr);
+                }
                 setIsProcessing(false);
               }
 
@@ -2309,7 +2701,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         } catch (err) {
           console.error('多角度调整失败:', err);
-          alert(`多角度调整失败: ${err}`);
+          // 提交阶段失败（无 taskId，consume 未结算）：不前端退点，由后端兜底扫描器在 15 分钟内自动退点
+          alert(`多角度调整失败: ${err}\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。`);
           setIsProcessing(false);
         }
 
@@ -2392,8 +2785,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
           videoCountDescription = `${videoCount}个视频`;
         }
 
-        const success = await onConsumePoints(pointsCost, `生成${videoCountDescription}`);
-        if (!success) return;
+        const videoConsumeRecordId = await onConsumePoints(pointsCost, `生成${videoCountDescription}`);
+        if (!videoConsumeRecordId) return;
+        consumeRecordIdRef.current = videoConsumeRecordId;
 
         setIsProcessing(true);
 
@@ -2537,9 +2931,15 @@ const NodeCard: React.FC<NodeCardProps> = ({
               }).catch(() => {});
             }
           }
+
+          // 生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+          if (onSettlePoints && consumeRecordIdRef.current) {
+            onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+          }
         } catch (err) {
           console.error("Video generation error:", err);
-          alert('视频生成失败');
+          // 失败不前端退点：consume 流水未结算，将由后端兜底扫描器在 15 分钟内自动退点
+          alert('视频生成失败\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。');
         } finally {
           setIsProcessing(false);
         }
@@ -2549,6 +2949,25 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
       // ⚡ SEEDANCE_MULTIMODAL 节点：地表最强 Seedance 2.0 多模态参考生视频
       if (node.type === NodeType.SEEDANCE_MULTIMODAL) {
+        // 防止双击重复触发
+        if (isProcessing) {
+          console.warn('[SEEDANCE] handleAction 重入被守卫拦截');
+          return;
+        }
+        setIsProcessing(true);
+        refundedRef.current = false;
+        pointsCostRef.current = 0;
+        taskIdRef.current = '';
+        // 防止双击重复触发
+        if (isProcessing) {
+          console.warn('[SEEDANCE] handleAction 重入被守卫拦截');
+          return;
+        }
+        setIsProcessing(true);
+        refundedRef.current = false;
+        pointsCostRef.current = 0;
+        taskIdRef.current = '';
+
         // 实时从后端检查权限（不使用缓存，确保管理员开关立即生效）
         let freshUser;
         try {
@@ -2618,8 +3037,16 @@ const NodeCard: React.FC<NodeCardProps> = ({
         const pointsPerSecond = await getDynamicPrice(seedanceModelId);
         const pointsCost = Math.ceil(duration * pointsPerSecond);
         const modelName = model.includes('fast') ? 'Seedance 2.0 Fast' : 'Seedance 2.0';
-        const success = await onConsumePoints(pointsCost, `${modelName}生成视频（${duration}秒，${referenceImages.length}张参考图）`);
-        if (!success) return;
+        const seedanceConsumeRecordId = await onConsumePoints(pointsCost, `${modelName}生成视频（${duration}秒，${referenceImages.length}张参考图）`);
+        if (!seedanceConsumeRecordId) return;
+        consumeRecordIdRef.current = seedanceConsumeRecordId;
+
+        // 保存 pointsCost 到 node.content（供退点时使用，避免闭包丢失）
+        onUpdateContent({
+          ...node.content,
+          pointsCost,
+        });
+        pointsCostRef.current = pointsCost;
 
         setIsProcessing(true);
 
@@ -2692,6 +3119,10 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   videos: [{ url: directUrl, prompt, mode: 'multimodal' }],
                   generatedPrompt: prompt
                 });
+                // 生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+                if (onSettlePoints && consumeRecordIdRef.current) {
+                  onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+                }
                 return;
               }
 
@@ -2745,12 +3176,19 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 });
               } catch {}
 
+              // 生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+              if (onSettlePoints && consumeRecordIdRef.current) {
+                onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+              }
+
               return;
             }
 
             if (statusData.status === 'failed') {
               onUpdateContent({ ...node.content, status: 'failed', errorMessage: statusData.errorMessage || '视频生成失败', taskId });
-              throw new Error(statusData.errorMessage || '视频生成失败');
+              const failErr = new Error(statusData.errorMessage || '视频生成失败');
+              (failErr as any).isApiFailed = true;  // 标记为API确认的失败
+              throw failErr;
             }
             // RUNNING / QUEUED 等其他状态继续轮询
           }
@@ -2759,12 +3197,17 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
         } catch (err: any) {
           console.error('⚡ [地表最强] 生成异常:', err);
-          // 生成失败，退回已扣除的点数
-          await onRefundPoints(pointsCost, `${modelName}视频生成失败退回（${duration}秒）`);
+
+          // 失败不前端退点：consume 流水未结算，将由后端兜底扫描器在 15 分钟内自动退点
+          onUpdateContent({
+            ...node.content,
+            status: 'failed',
+            errorMessage: `${err.message || '未知错误'}${taskId ? `\n任务ID: ${taskId}` : ''}`,
+          });
           if (err.message === 'REAL_PERSON_DETECTED' || (err.message && err.message.includes('REAL_PERSON_DETECTED'))) {
-            alert('⚠️ 生成失败：图片中包含真实人物，已退回点数。\n\n火山引擎平台安全策略禁止对真实人物图片生成视频。\n\n建议改用「动漫」「国漫」「皮克斯」等非真人风格重新生成角色图片后再试。');
+            alert('⚠️ 生成失败：图片中包含真实人物。\n\n火山引擎平台安全策略禁止对真实人物图片生成视频。\n建议改用「动漫」「国漫」「皮克斯」等非真人风格重新生成角色图片后再试。\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。');
           } else {
-            alert(`${modelName}视频生成失败: ${err.message || '未知错误'}，已退回 ${pointsCost} 点`);
+            alert(`${modelName}视频生成失败: ${err.message || '未知错误'}\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。`);
           }
         } finally {
           setIsProcessing(false);
@@ -2838,6 +3281,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
           const success = await onConsumePoints(pointsCost, `SD2 生成视频（${duration}秒，${model}）`);
           if (!success) return;
+          consumeRecordIdRef.current = success;
 
           // 保存 pointsCost 到 node.content，防止跨节点变量污染
           onUpdateContent({
@@ -2941,6 +3385,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
                         nodeType: node.type,
                         nodeId: node.id,
                       }).catch(() => {});
+
+                      // 生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+                      if (onSettlePoints && consumeRecordIdRef.current) {
+                        onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+                      }
                     }
                     setIsProcessing(false);
                     return;
@@ -2976,13 +3425,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
           } catch (err: any) {
             console.error('[SD2] 生成异常:', err);
-            // 不退点，只提示用户
+            // 失败不前端退点：consume 流水未结算，将由后端兜底扫描器在 15 分钟内自动退点
             onUpdateContent({
               ...node.content,
               status: 'failed',
-              errorMessage: `提交失败: ${err.message}\n\n点数未退回，请联系管理员处理。`
+              errorMessage: `提交失败: ${err.message}`
             });
-            alert(`SD2 任务提交失败\n\n错误：${err.message}\n\n点数未退回，请联系管理员。`);
+            alert(`SD2 任务提交失败\n\n错误：${err.message}\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。`);
             setIsProcessing(false);
           }
 
@@ -3058,6 +3507,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
           const pointsCost = Math.ceil(duration * finalPerSecond);
           const success = await onConsumePoints(pointsCost, `真人模型生成视频（${runResolution}，${duration}秒，${referenceImages.length}张参考图，${referenceVideoUrls.length}个参考视频，${referenceAudioUrls.length}个参考音频）`);
           if (!success) return;
+          consumeRecordIdRef.current = success;
 
           // 保存 pointsCost 到 node.content，防止跨节点变量污染
           onUpdateContent({
@@ -3155,18 +3605,18 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 return;
               }
 
-              // 超时检查：超过900秒则终止（不退点）
+              // 超时检查：超过900秒则终止。前端不退点，consume 流水未结算，由后端兜底扫描器自动退点
               if (Date.now() - pollStartTime > MAX_WAIT_MS) {
                 clearInterval(pollInterval);
-                console.warn('[Seedance 2.0 真人模型] 等待超时（900秒），不退点');
+                console.warn('[Seedance 2.0 真人模型] 等待超时（900秒）');
                 onUpdateContent({
                   ...node.content,
                   status: 'timeout',
-                  errorMessage: `生成超时（已等待15分钟）\n点数未退回，请联系管理员处理。\n任务ID: ${taskId}`,
+                  errorMessage: `生成超时（已等待15分钟）\n任务ID: ${taskId}`,
                   taskId
                 });
                 setIsProcessing(false);
-                alert(`⏱️ 生成超时（15分钟）\n点数未退回，请联系管理员处理。\n任务ID: ${taskId}`);
+                alert(`⏱️ 生成超时（15分钟）\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。\n任务ID: ${taskId}`);
                 return;
               }
 
@@ -3186,7 +3636,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   const videoResult = task.results.find((r: any) => r.outputType === 'mp4') || task.results[0];
                   const videoUrl = videoResult.url;
                   onUpdateContent({ ...node.content, videos: [{ url: videoUrl, prompt }], status: 'completed', taskId });
-                  console.log('✅ [Seedance 2.0 真人模型] 完成:', videoUrl);
+                  console.log('✅ [Seedance 2.0 真人模型] 完成:', taskId);
 
                   // 自动保存生成的视频到服务器
                   if (videoUrl) {
@@ -3196,6 +3646,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
                       nodeType: node.type,
                       nodeId: node.id,
                     }).catch(() => {});
+                  }
+
+                  // 生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+                  if (onSettlePoints && consumeRecordIdRef.current) {
+                    onSettlePoints(consumeRecordIdRef.current).catch(() => {});
                   }
 
                   setIsProcessing(false);
@@ -3235,8 +3690,30 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
                     const errMsg = `${rawErrMsg}${suggestedActions}`;
                     onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
-                    await onRefundPoints(pointsCost, `真人模型视频生成失败退回（${runResolution}，${duration}秒）`);
-                    alert(`🎬 真人模型生成失败\n已退回 ${pointsCost} 点\n\n错误详情：\n${errMsg}`);
+                    // 调用后端验证退点
+                    try {
+                      const refundResp = await fetch('/api/runninghub/request-refund', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          'Authorization': `Bearer ${localStorage.getItem('dazzling_star_token')}`,
+                        },
+                        body: JSON.stringify({
+                          taskId,
+                          pointsCost: pointsCostRef.current || node.content.pointsCost || pointsCost,
+                          failReason: rawErrMsg,
+                        }),
+                      });
+                      const refundData = await refundResp.json();
+                      if (refundData.success && refundData.refunded) {
+                        alert(`🎬 真人模型生成失败\n已退回 ${pointsCost} 点\n\n错误详情：\n${errMsg}`);
+                      } else {
+                        alert(`🎬 真人模型生成失败\n\n${refundData.message || '点数未退回，请联系管理员'}\n\n错误详情：\n${errMsg}`);
+                      }
+                    } catch (refundErr) {
+                      console.error('[真人模型] 退点请求失败:', refundErr);
+                      alert(`🎬 真人模型生成失败\n退点请求失败，请联系管理员\n任务ID: ${taskId}\n\n错误详情：\n${errMsg}`);
+                    }
                   }
                   setIsProcessing(false);
                 }
@@ -3248,15 +3725,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
           } catch (err) {
             console.error('[Seedance 2.0 真人模型] 生成异常:', err);
-            // 防重复退点
-            if (!refundedRef.current) {
-              refundedRef.current = true;
-              if (!refunded) {
-                refunded = true;
-                await onRefundPoints(pointsCost, `真人模型视频生成失败退回（${runResolution}，${duration}秒）`);
-              }
-            }
-            alert(`真人模型生成失败: ${(err as any).message || '未知错误'}，已退回 ${pointsCost} 点`);
+            // 提交失败不前端退点：consume 流水未结算，将由后端兜底扫描器在 15 分钟内自动退点
+            onUpdateContent({
+              ...node.content,
+              status: 'failed',
+              errorMessage: `提交失败: ${(err as any).message || '未知错误'}`,
+            });
+            alert(`真人模型生成失败: ${(err as any).message || '未知错误'}\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。`);
             setIsProcessing(false);
           }
 
@@ -3862,6 +4337,43 @@ const NodeCard: React.FC<NodeCardProps> = ({
         title="缩放"
         onMouseDown={handleResizeMouseDown}
       />
+
+      {/* 退点失败徽标 - 当节点 meta 有 refundStatus 时显示 */}
+      {node.meta?.refundStatus === 'failed' && (
+        <div
+          className="absolute top-2 right-2 z-20 bg-red-500/20 border border-red-500/40 rounded px-2 py-1 cursor-pointer hover:bg-red-500/30 transition-all"
+          style={{ minWidth: '80px' }}
+          title={node.meta.refundError || '退点失败，点击重试'}
+          onClick={async () => {
+            const taskId = node.content.taskId;
+            const cost = node.content.pointsCost;
+            if (!taskId) return;
+            try {
+              const token = localStorage.getItem('dazzling_star_token');
+              const resp = await fetch('/api/runninghub/request-refund', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+                body: JSON.stringify({ taskId, pointsCost: cost || 200 }),
+              });
+              const result = await resp.json();
+              if (result.refunded) {
+                onUpdateContent({ ...node.content, meta: { ...(node.meta || {}), refundStatus: 'refunded' } });
+              } else {
+                onUpdateContent({ ...node.content, meta: { ...(node.meta || {}), refundError: result.error || '重试失败' } });
+              }
+            } catch (e) {
+              console.error('重试退点失败:', e);
+              onUpdateContent({ ...node.content, meta: { ...(node.meta || {}), refundError: '重试网络错误' } });
+            }
+          }}
+        >
+          <div className="flex items-center gap-1">
+            <AlertTriangle size={10} className="text-red-400" />
+            <span className="text-[9px] text-red-300 font-medium">退点失败</span>
+            <span className="text-[8px] text-red-400 underline ml-0.5">重试</span>
+          </div>
+        </div>
+      )}
 
       {/* Node Body */}
       <div className="p-4 space-y-4">
@@ -5210,7 +5722,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
               </div>
 
               <EditPromptButton onClick={handleOpenPromptEditor} />
-              <GenerateButton label="立即生成" onClick={handleAction} nodeColor={nodeColor} />
+              <GenerateButton label="立即生成" disabled={isProcessing} onClick={handleAction} nodeColor={nodeColor} />
             </div>
           )}
 
@@ -5223,6 +5735,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
               onUpdateContent={onUpdateContent}
               onConsumePoints={onConsumePoints}
               onRefundPoints={onRefundPoints}
+              onSettlePoints={onSettlePoints}
               onImageClick={onImageClick}
               onOpenAnnotationEditor={(url, index, source) => {
                 setAnnotationImageUrl(url);
@@ -5310,7 +5823,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
               </div>
 
               <EditPromptButton onClick={handleOpenPromptEditor} />
-              <GenerateButton label="生成分镜" onClick={handleAction} nodeColor={nodeColor} />
+              <GenerateButton label="生成分镜" disabled={isProcessing} onClick={handleAction} nodeColor={nodeColor} />
             </div>
           )}
 
@@ -5386,7 +5899,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 />
               </div>
 
-              <GenerateButton label="清晰度提升" onClick={handleAction} nodeColor={nodeColor} />
+              <GenerateButton label="清晰度提升" disabled={isProcessing} onClick={handleAction} nodeColor={nodeColor} />
             </div>
           )}
 
@@ -5401,7 +5914,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 )}
               </div>
 
-              <GenerateButton label="裁剪内容" onClick={handleAction} nodeColor={nodeColor} />
+              <GenerateButton label="裁剪内容" disabled={isProcessing} onClick={handleAction} nodeColor={nodeColor} />
             </div>
           )}
 
@@ -5412,7 +5925,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 <div className="text-[10px] text-gray-400">
                   待上传: {node.content.inputImages?.length || 0} 张图片 (Base64)
                 </div>
-                <GenerateButton label="上传到服务器" onClick={handleAction} nodeColor={nodeColor} />
+                <GenerateButton label="上传到服务器" disabled={isProcessing} onClick={handleAction} nodeColor={nodeColor} />
               </div>
 
               {/* 分隔线 */}

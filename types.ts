@@ -38,6 +38,12 @@ export interface NodeData {
     startTime?: number; // 开始时间戳
     stageDescription?: string; // 阶段描述
   };
+  // 节点元数据（用于退点失败徽标等状态）
+  meta?: {
+    refundStatus?: string;
+    refundError?: string;
+    [key: string]: any;
+  };
 }
 
 export interface Connection {

@@ -298,16 +298,18 @@ const AdminPanel: React.FC = () => {
     const description = prompt(`请输入${amount > 0 ? '充值' : '扣除'}说明：`);
     if (!description) return;
     try {
-      await request(`/api/admin/users/${userId}/adjust-points`, {
+      const result = await request(`/api/admin/users/${userId}/adjust-points`, {
         method: 'POST',
         body: JSON.stringify({ amount, description }),
       });
-      setUsersPage(1);
       await loadUsers();
-      alert('点数调整成功');
-    } catch (error) {
+      alert(`点数调整成功！${amount > 0 ? '+' : ''}${amount}点，调整后余额：${result.newBalance}点`);
+    } catch (error: any) {
+      const msg = error?.message || '操作失败';
       console.error('调整点数失败:', error);
-      alert('操作失败');
+      alert(`点数调整失败：${msg}`);
+      // 失败时也刷新列表，确保显示最新余额
+      await loadUsers().catch(() => {});
     }
   };
 

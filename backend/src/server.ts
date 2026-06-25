@@ -1,11 +1,11 @@
 import express, { Request, Response, NextFunction } from 'express';
 import http from 'http';
-import multer from 'multer';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
 import { Pool } from 'pg';
 import { config } from './config';
 import { apiLogger } from './middlewares/apiLogger';
+
 
 // Import routes
 import authRoutes from './routes/auth';
@@ -20,15 +20,21 @@ import diagnosticsRoutes from './routes/diagnostics';
 import rechargeRoutes from './routes/recharge';
 import messageRoutes from './routes/messages';
 import blendEnhancedRoutes from './routes/blendEnhanced';
-import kegeImageEditRoutes from './routes/kegeImageEdit';
-import sd2Routes from './routes/sd2';
-import internalSyncRoutes from './routes/internalSync';
 import pricingRoutes from './routes/pricing';
+import sd2Routes from './routes/sd2';
+import runninghubRoutes from './routes/runninghub';
 
 // Import cloud render services
 import { RenderTaskService } from './services/cloudRender/RenderTaskService';
 import { RenderTaskPoller } from './services/cloudRender/RenderTaskPoller';
+import { RenderTaskTimeoutScanner } from './services/cloudRender/RenderTaskTimeoutScanner';
 import { createRenderTaskRoutes, createAuthMiddleware } from './routes/renderTasks';
+
+// v4.5 统一退点：退点通知路由 + 同步退点巡检器
+import refundNotificationsRoutes from './routes/refundNotifications';
+import { SyncRefundChecker } from './services/unifiedRefund/SyncRefundChecker';
+// 图片生成（前端直扣点路径）孤儿扣点兜底退点扫描器
+import { OrphanConsumeRefundChecker } from './services/unifiedRefund/OrphanConsumeRefundChecker';
 
 // Initialize Express app
 const app = express();
@@ -47,8 +53,46 @@ const pool = new Pool({
 const taskService = new RenderTaskService(pool);
 const poller = new RenderTaskPoller(pool);
 poller.start(120000); // 120秒轮询间隔（优化后降低77%请求频率）
+// v4.5：超时阈值改为配置项（环境变量 RENDER_TASK_TIMEOUT_MINUTES，默认 30 分钟），无参构造
+const timeoutScanner = new RenderTaskTimeoutScanner();
+timeoutScanner.start(60000); // 每 60s 扫描一次卡死任务，标 failed:timeout 并交统一退点服务退点
+
+// v4.5：同步退点巡检器（扫描 generation_tasks 超时/失败任务，交 UnifiedRefundService 退点）
+// 超时阈值 SYNC_TASK_TIMEOUT_MINUTES（默认 30 分钟），可由环境变量覆盖
+const syncRefundChecker = new SyncRefundChecker(pool);
+syncRefundChecker.start(60000); // 每 60s 巡检一次
+
+// 图片生成（前端直扣点、不建任务表路径）孤儿扣点兜底退点扫描器：
+// 失败时前端只弹窗、不退点；扣点后超过 15 分钟（ORPHAN_REFUND_TIMEOUT_MINUTES 可覆盖）
+// 仍未成功结算(settled_at IS NULL)且未退点者，由本扫描器幂等退点。
+const orphanRefundChecker = new OrphanConsumeRefundChecker(pool);
+orphanRefundChecker.start(60000); // 每 60s 巡检一次
 
 console.log('✅ Cloud render services initialized');
+
+// ===========================================
+// 定时清理超过 3 天的生成记录
+// ===========================================
+async function cleanupOldGenerations() {
+  try {
+    const result = await pool.query(
+      `DELETE FROM generations
+       WHERE created_at < NOW() - INTERVAL '3 days'`
+    );
+    const deletedCount = result.rowCount || 0;
+    if (deletedCount > 0) {
+      console.log(`[定时清理] 已删除 ${deletedCount} 条超过 3 天的生成记录`);
+    }
+  } catch (error) {
+    console.error('[定时清理] 清理生成记录失败:', error);
+  }
+}
+
+// 每 1 小时执行一次清理任务
+setInterval(cleanupOldGenerations, 60 * 60 * 1000);
+
+// 启动时执行一次清理
+cleanupOldGenerations();
 
 // ===========================================
 // Middleware
@@ -65,10 +109,6 @@ app.use(
     credentials: true,
   })
 );
-
-// KegeAI GPT Image 2 溶图路由（必须在全局 express.json() 之前挂载）
-// 否则 /api/kege/blend 的 60MB 请求会被全局默认 limit 拦截
-app.use("/api/kege", kegeImageEditRoutes);
 
 // Body parser
 app.use(express.json({ limit: '50mb' })); // 支持大型Base64图片
@@ -146,17 +186,18 @@ app.use('/api/messages', messageRoutes);
 // Blend enhanced route
 app.use('/api/blend-enhanced', writeLimiter, blendEnhancedRoutes);
 
-// SD2 Video Generation route
-app.use('/api/sd2', sd2Routes);
-
-// Internal sync routes (for distribution admin to sync prices)
-app.use('/api/internal/sync', internalSyncRoutes);
-
-// Pricing routes (for frontend to get user-specific prices)
+// Pricing routes
 app.use('/api/pricing', pricingRoutes);
+app.use('/api/sd2', sd2Routes);
 
 // Cloud render routes (with auth middleware)
 app.use('/api/render-tasks', createAuthMiddleware(), createRenderTaskRoutes(taskService));
+
+// RunningHub request-refund route (for DETAIL_REFINE / MULTI_ANGLE / ZIYOU_VIDEO)
+app.use('/api/runninghub', writeLimiter, runninghubRoutes);
+
+// v4.5 统一退点：退点通知列表/已读
+app.use('/api/refund-notifications', refundNotificationsRoutes);
 
 // 404 handler
 app.use((req: Request, res: Response) => {
@@ -176,32 +217,6 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   }
 
   res.status(500).json({ error: 'Internal server error' });
-});
-
-// Multer 错误处理：捕获 upload.array() 在业务 handler 之前抛出的错误
-app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
-  if (err instanceof multer.MulterError) {
-    if (err.code === "LIMIT_FILE_SIZE") {
-      return res.status(400).json({
-        success: false,
-        error: "单张图片超过大小限制",
-      });
-    }
-
-    if (err.code === "LIMIT_FILE_COUNT") {
-      return res.status(400).json({
-        success: false,
-        error: "图片数量超过限制",
-      });
-    }
-
-    return res.status(400).json({
-      success: false,
-      error: `文件上传错误: ${err.code}`,
-    });
-  }
-
-  next(err);
 });
 
 // ===========================================

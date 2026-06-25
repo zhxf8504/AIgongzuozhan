@@ -33,6 +33,10 @@ export interface ConsumePointsData {
   amount: number;
   description?: string;
   relatedId?: string;
+  // P0-2: 后端按 modelId×quantity 用真实计费系统重算并校验，防止前端篒改 amount
+  modelId?: string;
+  quantity?: number;
+  expectedAmount?: number;
 }
 
 export interface ConsumePointsResponse {
@@ -148,4 +152,37 @@ export async function refundPoints(data: RefundPointsData): Promise<RefundPoints
     method: 'POST',
     body: JSON.stringify(data),
   });
+}
+
+/**
+ * 标记消费流水「已成功结算」（生成成功后调用）
+ *
+ * 配合后端 OrphanConsumeRefundChecker 兜底退点：
+ *   - 图片生成成功后调用本接口，把对应 consume 流水 settled_at 置 NOW()。
+ *   - 兜底扫描器只退「settled_at IS NULL（未成功结算）且超时未退点」的孤儿扣点，
+ *     因此成功结算的扣点不会被误退。
+ *
+ * 失败不应影响用户主流程，调用方应静默处理（catch 后忽略）。
+ */
+export async function settlePoints(consumeRecordId: number): Promise<void> {
+  if (DEV_MODE_SKIP_BACKEND) {
+    return;
+  }
+  if (!consumeRecordId || consumeRecordId <= 0) {
+    return;
+  }
+
+  try {
+    await request<{ message: string; settled: boolean; consumeRecordId: number }>(
+      '/api/points/settle',
+      {
+        method: 'POST',
+        body: JSON.stringify({ consumeRecordId }),
+      }
+    );
+  } catch (e) {
+    // 静默：结算标记失败不影响主流程，后端兜底扫描器仅在超时(15分钟)后才退，
+    // 期间通常已重试成功；即便偶发漏标，最坏情况只是被兜底误退，不会丢钱。
+    console.warn('[settlePoints] 结算标记失败（已静默）:', e);
+  }
 }

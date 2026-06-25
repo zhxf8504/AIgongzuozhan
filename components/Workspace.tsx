@@ -42,7 +42,7 @@ import {
   Check,
   Wand2
 } from 'lucide-react';
-import { consumePoints, refundPoints } from '../services/pointsService';
+import { consumePoints, refundPoints, settlePoints } from '../services/pointsService';
 import { downloadImage } from '../utils/downloadImage';
 import * as workflowService from '../services/workflowService';
 import { getToken } from '../services/backendApi';
@@ -517,27 +517,57 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints, us
   };
 
   // 点数消费函数 - 调用后端 API
-  const handleConsumePoints = async (amount: number, description?: string): Promise<boolean> => {
+  // v4.5：成功返回 consume 流水 recordId（用于成功 settle / 兜底退点绑定），失败返回 null
+  const handleConsumePoints = async (
+    amount: number,
+    description?: string,
+    billing?: { modelId?: string; quantity?: number }
+  ): Promise<number | null> => {
     try {
-      const result = await consumePoints({ amount, description });
+      const result = await consumePoints({
+        amount,
+        description,
+        relatedId: null,
+        modelId: billing?.modelId,
+        quantity: billing?.quantity,
+        expectedAmount: billing?.modelId ? amount : undefined,
+      });
       // 更新前端显示的点数余额
       onUpdatePoints(result.balanceAfter);
-      return true;
+      return result.recordId;
     } catch (error: any) {
       console.error('Failed to consume points:', error);
       alert(error.message || '点数扣除失败');
-      return false;
+      return null;
     }
   };
 
+  // v4.5：图片生成成功后标记 consume 流水已结算（避免被后端兜底扫描器误退）。失败静默。
+  const handleSettlePoints = async (consumeRecordId: number): Promise<void> => {
+    await settlePoints(consumeRecordId);
+  };
+
   // 点数退回函数 - 生成失败时补偿
-  const handleRefundPoints = async (amount: number, description?: string, taskId?: string): Promise<void> => {
+  const handleRefundPoints = async (
+    amount: number,
+    description?: string,
+    taskId?: string
+  ): Promise<void> => {
     try {
       const result = await refundPoints({ amount, description, relatedId: taskId });
       onUpdatePoints(result.balanceAfter);
       console.log(`点数退回: ${amount} 点 - ${description || '未说明'}`);
     } catch (error: any) {
       console.error('Failed to refund points:', error);
+      // 退点失败：记录节点状态 + 提示用户
+      if (taskId) {
+        // 更新节点元数据，标记退点失败（用于后续徽标展示）
+        updateNodeMeta(taskId as string, {
+          refundStatus: 'failed',
+          refundError: error.message,
+        });
+      }
+      alert(`退点失败（任务 ${taskId}）：${error.message}\n\n可在节点上查看徽标并点击重试。`);
     }
   };
 
@@ -1336,6 +1366,11 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints, us
 
   const updateNodeSize = useCallback((id: string, width: number, height: number) => {
     setNodes(prev => prev.map(n => n.id === id ? { ...n, size: { width, height } } : n));
+  }, []);
+
+  // 更新节点元数据（用于退点失败徽标等状态）
+  const updateNodeMeta = useCallback((id: string, meta: Record<string, any>) => {
+    setNodes(prev => prev.map(n => n.id === id ? { ...n, meta: { ...(n.meta || {}), ...meta } } : n));
   }, []);
 
   const removeNode = (id: string) => {
@@ -2961,6 +2996,7 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints, us
               connections={connections} // ✨ 传递连接数据
               onConsumePoints={handleConsumePoints}
               onRefundPoints={handleRefundPoints}
+              onSettlePoints={handleSettlePoints}
               onBatchAddNodes={handleBatchAddNodes}
               onContextMenu={handleNodeContextMenu}
               onImageClick={setPreviewImage}

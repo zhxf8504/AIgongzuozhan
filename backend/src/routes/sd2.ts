@@ -287,14 +287,41 @@ router.post('/request-refund', authenticateToken, async (req: AuthRequest, res: 
     }
 
     // 第3步：执行退点
+    // 新签名要求传入原消费流水 ID（source_consume_record_id），用于绑定幂等。
+    // 以 related_id = taskId 且 type = 'consume' 反查原始扣点流水。
+    const consumeRow = await pool.query(
+      `SELECT id FROM points_records
+        WHERE user_id = $1 AND type = 'consume' AND related_id = $2
+        ORDER BY id DESC
+        LIMIT 1`,
+      [userId, taskId]
+    );
+    if (consumeRow.rows.length === 0) {
+      return res.json({
+        success: false,
+        refunded: false,
+        message: '未找到该任务的原始扣点流水，拒绝退点。请联系管理员手动处理。',
+      });
+    }
+    const sourceConsumeRecordId = consumeRow.rows[0].id;
+
     try {
       await PointsModel.refundPoints(
         userId,
         pointsCost,
         `SD2 视频生成失败退回（原因：${realError || failReason || '未知'}）`,
-        taskId
+        taskId,
+        sourceConsumeRecordId
       );
     } catch (refundErr: any) {
+      // 五审-1：已退点抛 REFUND_ALREADY_EXISTS，统一识别为幂等成功
+      if (refundErr.code === 'REFUND_ALREADY_EXISTS') {
+        return res.json({
+          success: true,
+          refunded: false,
+          message: '该任务已退点过，无法重复退点。',
+        });
+      }
       if (refundErr.message && refundErr.message.includes('已退点过')) {
         return res.json({
           success: true,

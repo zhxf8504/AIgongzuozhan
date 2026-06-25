@@ -105,14 +105,8 @@ export class VolcanoAIService {
           throw new Error('AI 返回的内容为空');
         }
 
-        const finishReason = choice.finish_reason || 'unknown';
         console.log(`[VolcanoAI] ✅ 生成成功，返回 ${content.length} 字符`);
-        console.log(`[VolcanoAI] Token 使用: ${response.data.usage.total_tokens} (completion: ${response.data.usage.completion_tokens})`);
-        console.log(`[VolcanoAI] finish_reason: ${finishReason}`);
-
-        if (finishReason === 'length') {
-          console.warn('[VolcanoAI] ⚠️ 输出因 token 限制被截断！');
-        }
+        console.log(`[VolcanoAI] Token 使用: ${response.data.usage.total_tokens}`);
 
         return content;
       } catch (error: any) {

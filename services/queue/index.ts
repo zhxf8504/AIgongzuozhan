@@ -1,58 +1,57 @@
 /**
- * 任务队列导出文件
- * 统一导出队列管理器、相关类型以及引擎专用入队函数
+ * 任务队列模块导出
  */
 
-export { TaskQueueManager, taskQueue } from './TaskQueueManager';
-export type {
-  QueuedTask,
-  TaskStatus,
-  TaskPriority,
-  QueueStats,
-  NodeQueueStats
-} from './TaskQueueManager';
-
-import { taskQueue } from './TaskQueueManager';
 import type { QueuedTask } from './TaskQueueManager';
 
-/**
- * 通用入队辅助函数
- * 将任务加入队列并返回 Promise，resolve 为任务结果
- */
-function enqueueTask<T>(task: Omit<QueuedTask<T>, 'id' | 'status' | 'createdAt'>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
+import { taskQueue } from './TaskQueueManager';
+export * from './TaskQueueManager';
+export { taskQueue };
+
+export const KEGEAI_NODE_ID = 'kegeai';
+export const VOLCANO_NODE_ID = 'volcano';
+export const MINIMAX_NODE_ID = 'minimax';
+export const POLLO_NODE_ID = 'pollo';
+
+const DEFAULT_MAX_CONCURRENT = 2;
+
+taskQueue.setNodeMaxConcurrent(KEGEAI_NODE_ID, DEFAULT_MAX_CONCURRENT);
+taskQueue.setNodeMaxConcurrent(VOLCANO_NODE_ID, DEFAULT_MAX_CONCURRENT);
+taskQueue.setNodeMaxConcurrent(MINIMAX_NODE_ID, DEFAULT_MAX_CONCURRENT);
+taskQueue.setNodeMaxConcurrent(POLLO_NODE_ID, DEFAULT_MAX_CONCURRENT);
+
+type QueuedTaskPayload<T> = Omit<QueuedTask<T>, 'id' | 'status' | 'createdAt'>;
+
+type EngineNodeId = typeof KEGEAI_NODE_ID | typeof VOLCANO_NODE_ID | typeof MINIMAX_NODE_ID | typeof POLLO_NODE_ID;
+
+function enqueueEngineTask<T>(nodeId: EngineNodeId, task: QueuedTaskPayload<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
     taskQueue.addTask<T>({
       ...task,
-      onComplete: (result: T) => resolve(result),
-      onError: (error: Error) => reject(error)
+      metadata: {
+        ...task.metadata,
+        nodeId
+      },
+      onComplete: resolve,
+      onError: reject
     });
   });
 }
 
-/** KegeAI 引擎专用入队函数 */
-export function enqueueKegeaiTask<T = string | null>(
-  task: Omit<QueuedTask<T>, 'id' | 'status' | 'createdAt'>
-): Promise<T> {
-  return enqueueTask<T>(task);
+export function enqueueKegeaiTask<T>(task: QueuedTaskPayload<T>): Promise<T> {
+  return enqueueEngineTask(KEGEAI_NODE_ID, task);
 }
 
-/** MiniMax 引擎专用入队函数 */
-export function enqueueMiniMaxTask<T = string | null>(
-  task: Omit<QueuedTask<T>, 'id' | 'status' | 'createdAt'>
-): Promise<T> {
-  return enqueueTask<T>(task);
+export function enqueueVolcanoTask<T>(task: QueuedTaskPayload<T>): Promise<T> {
+  return enqueueEngineTask(VOLCANO_NODE_ID, task);
 }
 
-/** Pollo 引擎专用入队函数 */
-export function enqueuePolloTask<T = string | null>(
-  task: Omit<QueuedTask<T>, 'id' | 'status' | 'createdAt'>
-): Promise<T> {
-  return enqueueTask<T>(task);
+export function enqueueMiniMaxTask<T>(task: QueuedTaskPayload<T>): Promise<T> {
+  return enqueueEngineTask(MINIMAX_NODE_ID, task);
 }
 
-/** Volcano 引擎专用入队函数 */
-export function enqueueVolcanoTask<T = string | null>(
-  task: Omit<QueuedTask<T>, 'id' | 'status' | 'createdAt'>
-): Promise<T> {
-  return enqueueTask<T>(task);
+export function enqueuePolloTask<T>(task: QueuedTaskPayload<T>): Promise<T> {
+  return enqueueEngineTask(POLLO_NODE_ID, task);
 }
+
+

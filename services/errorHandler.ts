@@ -206,9 +206,6 @@ function parsePolloError(errorBody: any): string {
  * 安全地记录日志（自动脱敏）
  */
 export function safeLog(message: string, ...args: any[]) {
-  if (!import.meta.env.DEV) {
-    return;
-  }
   const redactedMessage = redactSecrets(message);
   const redactedArgs = args.map(arg =>
     typeof arg === 'string' ? redactSecrets(arg) : arg
@@ -220,9 +217,6 @@ export function safeLog(message: string, ...args: any[]) {
  * 安全地记录错误日志（自动脱敏）
  */
 export function safeError(message: string, ...args: any[]) {
-  if (!import.meta.env.DEV) {
-    return;
-  }
   const redactedMessage = redactSecrets(message);
   const redactedArgs = args.map(arg =>
     typeof arg === 'string' ? redactSecrets(arg) : arg

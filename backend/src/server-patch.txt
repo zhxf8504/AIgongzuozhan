@@ -1,0 +1,25 @@
+# 在第6行后添加（import语句区域）
+import { monitorConcurrency } from './middlewares/concurrencyMonitor';
+
+# 在第14行后添加（routes import区域）
+import proxyEnhancedRoutes from './routes/proxy-enhanced';
+
+# 在第73行后添加（middleware区域，在 apiLogger 之后）
+// Concurrency monitoring
+app.use('/api/', monitorConcurrency);
+
+# 在routes区域添加（约第90行，在其他routes之后）
+// Enhanced proxy routes (with queue and rate limiting)
+app.use(proxyEnhancedRoutes);
+
+# 在routes区域添加监控端点
+// Monitoring endpoints
+app.get('/api/monitor/stats', (req: Request, res: Response) => {
+  const { concurrencyMonitor } = require('./middlewares/concurrencyMonitor');
+  const { userRequestQueue } = require('./utils/requestQueue');
+  
+  res.json({
+    concurrency: concurrencyMonitor.getStats(),
+    queue: userRequestQueue.getStats()
+  });
+});

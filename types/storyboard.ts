@@ -81,24 +81,22 @@ export interface SequenceBoardPrompt {
 
 // 动态提示词（Motion Prompt）- 单个格子的动态描述
 export interface MotionPrompt {
-  sourceType: 'beatBoard' | 'sequenceBoard';
   sourceGridIndex: number; // 来源的Beat Board格子编号 (1-9)
-  cellIndex?: number; // Sequence Board格子编号 (1-4)
-  globalIndex: number; // 全局编号
+  cellIndex: number; // Sequence Board格子编号 (1-4)
+  globalIndex: number; // 全局编号 (1-36)
   motionDescription: string; // 动态提示词（20-80字符）
 }
 
-// 动态提示词结果
+// 动态提示词结果（36个）
 export interface MotionPromptResult {
   projectName: string;
   episode: string;
   visualStyle: string;
   targetMedium: string;
   aspectRatio: string;
-  prompts: MotionPrompt[]; // 九宫格 + 四宫格动态提示词
+  prompts: MotionPrompt[]; // 36个动态提示词
   fullText: string; // 完整的所有动态提示词文本（用于复制）
 }
-
 
 // 生成状态
 export type GenerationStatus = 'idle' | 'loading' | 'completed' | 'failed';

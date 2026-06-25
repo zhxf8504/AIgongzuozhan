@@ -217,8 +217,9 @@ interface BlendNodeParamsProps {
   allNodes: NodeData[];
   isProcessing: boolean;
   onUpdateContent: (content: any) => void;
-  onConsumePoints: (amount: number, description?: string) => Promise<boolean>;
+  onConsumePoints: (amount: number, description?: string) => Promise<number | null>;
   onRefundPoints: (amount: number, description?: string) => Promise<void>;
+  onSettlePoints?: (consumeRecordId: number) => Promise<void>;
   onImageClick: (imageUrl: string) => void;
   onOpenAnnotationEditor: (url: string, index: number, source: 'seedance' | 'ziyou' | 'blend') => void;
   onLoadTemplate: () => void;
@@ -236,6 +237,7 @@ export const BlendNodeParams: React.FC<BlendNodeParamsProps> = ({
   onUpdateContent,
   onConsumePoints,
   onRefundPoints,
+  onSettlePoints,
   onImageClick,
   onOpenAnnotationEditor,
   onLoadTemplate,
@@ -597,11 +599,14 @@ export const BlendNodeParams: React.FC<BlendNodeParamsProps> = ({
     console.log('📊 [溶图] role 计数:', roleCounts);
 
     const blendPoints = await getDynamicPrice('blend');
-    const success = await onConsumePoints(blendPoints, '生成溶图');
-    if (!success) {
+    const blendConsumeRecordId = await onConsumePoints(blendPoints, '生成溶图');
+    if (!blendConsumeRecordId) {
       console.error('❌ [溶图] 点数扣除失败');
       return;
     }
+
+    // 防止双重退点的标记（升级为 useRef，跨调用共享）
+    const refundedRef = useRef(false);
 
     // 🟣 进入正式生成阶段：立即显示等待遮罩（直到出图/失败为止）
     onProcessingStart?.();
@@ -744,6 +749,10 @@ export const BlendNodeParams: React.FC<BlendNodeParamsProps> = ({
 
       // 自动保存溶图后的图片到服务器
       if (result.cosUrl) {
+        // v4.5：生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+        if (onSettlePoints && blendConsumeRecordId) {
+          onSettlePoints(blendConsumeRecordId).catch(() => {});
+        }
         autoSaveGeneratedMedia({
           mediaUrl: result.cosUrl,
           mediaType: 'image',
@@ -763,11 +772,11 @@ export const BlendNodeParams: React.FC<BlendNodeParamsProps> = ({
       if (blendedImage) {
         console.log('✅ [溶图] 图片生成成功，长度:', blendedImage.length, '字符');
       } else {
-        console.error('❌ [溶图] 图片生成失败，返回 null，退回点数');
-        try {
-          await onRefundPoints(200, '溶图生图失败退回点数');
-        } catch (refundErr) {
-          console.error('❌ [溶图] 点数退回失败:', refundErr);
+        // v4.5：溶图失败不再前端主动退点，改由后端兜底扫描器 15 分钟内自动退还
+        console.error('❌ [溶图] 图片生成失败，返回 null，等待后端兜底退点');
+        if (!refundedRef.current) {
+          refundedRef.current = true;
+          alert('图片生成失败。您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。');
         }
       }
 
@@ -819,6 +828,10 @@ export const BlendNodeParams: React.FC<BlendNodeParamsProps> = ({
 
       // 自动保存溶图后的图片到服务器
       if (blendedImage) {
+        // v4.5：生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
+        if (onSettlePoints && blendConsumeRecordId) {
+          onSettlePoints(blendConsumeRecordId).catch(() => {});
+        }
         autoSaveGeneratedMedia({
           mediaUrl: blendedImage,
           mediaType: 'image',
@@ -829,14 +842,13 @@ export const BlendNodeParams: React.FC<BlendNodeParamsProps> = ({
     }
     } catch (err) {
       console.error('❌ [溶图] 生成异常:', err);
-      // 生图失败，退回点数
-      try {
-        await onRefundPoints(200, '溶图生成失败退回点数');
-      } catch (refundErr) {
-        console.error('❌ [溶图] 点数退回失败:', refundErr);
-      }
+      // v4.5：生图异常不再前端主动退点，改由后端兜底扫描器 15 分钟内自动退还
+      const alreadyNotified = refundedRef.current;
+      refundedRef.current = true;
       const message = err instanceof Error ? err.message : '溶图生成失败，请稍后重试';
-      alert(`溶图失败：${message}`);
+      if (!alreadyNotified) {
+        alert(`溶图失败：${message}\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。`);
+      }
     } finally {
       // 清除等待状态（无论成功/失败/异常都关闭遮罩）
       if (onProcessingComplete) {

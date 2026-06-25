@@ -2,22 +2,6 @@ import React, { useState } from 'react';
 import { Check, X } from 'lucide-react';
 import { MaterialItem } from '../types';
 
-// 处理外部图片 URL（通过后端代理解决 CORS）
-const getOptimizedImageUrl = (url: string): string => {
-  if (!url) return '';
-  // 外部 HTTP(S) 图片：使用后端代理解决 CORS 问题
-  if (url.startsWith('http://') || url.startsWith('https://')) {
-    // 本地部署的图片不需要代理
-    if (typeof window !== 'undefined' && (url.includes(window.location.hostname) || url.includes('localhost'))) {
-      return url;
-    }
-    // 其他外部图片都通过代理
-    return `/api/proxy/image?url=${encodeURIComponent(url)}`;
-  }
-  // Base64 或其他格式直接返回
-  return url;
-};
-
 interface MaterialPanelProps {
   id: string;
   position: { x: number; y: number };
@@ -53,21 +37,18 @@ export const MaterialPanel: React.FC<MaterialPanelProps> = ({
 
   // 🚀 性能优化：使用 ref 保存 scale 和回调，避免闭包问题
   const scaleRef = React.useRef(scale);
-  const offsetRef = React.useRef(offset);
-  const positionRef = React.useRef(position);   // ← 始终跟踪最新 position
   const dragStartRef = React.useRef({ x: 0, y: 0 });
-  const dragStartPosRef = React.useRef({ x: 0, y: 0 });
   const sizeRef = React.useRef(size);
   const onUpdatePositionRef = React.useRef(onUpdatePosition);
   const onUpdateSizeRef = React.useRef(onUpdateSize);
 
-  // 同步更新 ref（render 阶段直接赋值，确保 mousedown 拿到最新值）
-  scaleRef.current = scale;
-  offsetRef.current = offset;
-  positionRef.current = position;
-  sizeRef.current = size;
-  onUpdatePositionRef.current = onUpdatePosition;
-  onUpdateSizeRef.current = onUpdateSize;
+  // 每次渲染更新 ref
+  React.useEffect(() => {
+    scaleRef.current = scale;
+    sizeRef.current = size;
+    onUpdatePositionRef.current = onUpdatePosition;
+    onUpdateSizeRef.current = onUpdateSize;
+  });
 
   // 处理面板拖拽
   const handlePanelMouseDown = (e: React.MouseEvent) => {
@@ -78,20 +59,17 @@ export const MaterialPanel: React.FC<MaterialPanelProps> = ({
 
     e.stopPropagation();
     setIsDragging(true);
-    // 使用 positionRef 获取最新位置，避免闭包陈旧值问题
-    dragStartRef.current = { x: e.clientX, y: e.clientY };
-    dragStartPosRef.current = { x: positionRef.current.x, y: positionRef.current.y };
+    dragStartRef.current = {
+      x: e.clientX - position.x * scaleRef.current,
+      y: e.clientY - position.y * scaleRef.current
+    };
   };
 
   // 🚀 使用 useCallback + ref，确保事件监听器稳定
   const handlePanelMouseMove = React.useCallback((e: MouseEvent) => {
-    // 增量拖拽：和 NodeCard 相同的方式，不依赖 pan
-    const dx = (e.clientX - dragStartRef.current.x) / scaleRef.current;
-    const dy = (e.clientY - dragStartRef.current.y) / scaleRef.current;
-    onUpdatePositionRef.current({
-      x: dragStartPosRef.current.x + dx,
-      y: dragStartPosRef.current.y + dy
-    });
+    const newX = (e.clientX - dragStartRef.current.x) / scaleRef.current;
+    const newY = (e.clientY - dragStartRef.current.y) / scaleRef.current;
+    onUpdatePositionRef.current({ x: newX, y: newY });
   }, []);
 
   const handlePanelMouseUp = React.useCallback(() => {
@@ -272,7 +250,7 @@ export const MaterialPanel: React.FC<MaterialPanelProps> = ({
                 `}
               >
                 <img
-                  src={getOptimizedImageUrl(material.url)}
+                  src={material.url}
                   alt={`素材 ${idx + 1}`}
                   className="w-full h-full object-cover"
                   draggable={false}

@@ -7,8 +7,6 @@ export interface RegisterData {
   email: string;
   phone: string;
   password: string;
-  invitationCode?: string;
-  verifyCode: string;
 }
 
 export interface LoginData {
@@ -24,27 +22,13 @@ export interface UserInfo {
   status: 'reviewing' | 'active' | 'disabled';
   points: number;
   createdAt: string;
-  premiumFeatures?: {
-    seedance?: boolean;
-    [key: string]: boolean | undefined;
-  };
+  premiumFeatures?: { seedance?: boolean };
 }
 
 export interface AuthResponse {
   message: string;
   token: string;
   user: UserInfo;
-}
-
-/**
- * 发送短信验证码
- */
-export async function sendVerifyCode(phone: string): Promise<{ message: string }> {
-  const response = await request<{ message: string }>('/api/auth/send-verify-code', {
-    method: 'POST',
-    body: JSON.stringify({ phone }),
-  });
-  return response;
 }
 
 /**
@@ -163,35 +147,15 @@ export async function getCurrentUser(): Promise<UserInfo> {
 }
 
 /**
+ * 权限检查：是否拥有“地表最强”(seedance) 高级功能权限
+ */
+export function hasSeedancePermission(user?: UserInfo | null): boolean {
+  return user ? user.premiumFeatures?.seedance === true : false;
+}
+
+/**
  * 退出登录
  */
 export function logout(): void {
   clearToken();
-}
-
-/**
- * 检查用户是否有SEEDANCE权限
- */
-export function hasSeedancePermission(user: UserInfo | null): boolean {
-  if (!user) return false;
-  return user.premiumFeatures?.seedance === true;
-}
-
-/**
- * 获取用户权限信息
- */
-export async function getUserPermissions(): Promise<{ seedance_enabled: boolean }> {
-  if (DEV_MODE_SKIP_BACKEND) {
-    return { seedance_enabled: true };
-  }
-
-  try {
-    const response = await request<{ permissions: { seedance_enabled: boolean } }>('/api/auth/permissions', {
-      method: 'GET',
-    });
-    return response.permissions;
-  } catch (error) {
-    console.error('Failed to fetch user permissions:', error);
-    return { seedance_enabled: false };
-  }
 }

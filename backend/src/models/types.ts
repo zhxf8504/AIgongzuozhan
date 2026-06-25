@@ -6,7 +6,6 @@ export interface User {
   role: 'user' | 'admin';
   status: 'reviewing' | 'active' | 'disabled';
   premium_features?: Record<string, any>;
-  agent_id?: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -27,6 +26,8 @@ export interface PointsRecord {
   balance_after: number;
   description?: string;
   related_id?: string;
+  // v4.5（问题三）：退款流水绑定原消费流水 ID，做退款幂等依据
+  source_consume_record_id?: number;
   created_at: Date;
 }
 

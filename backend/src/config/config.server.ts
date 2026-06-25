@@ -110,7 +110,7 @@ export const config: Config = {
   },
 
   newUserBonusPoints: parseInt(process.env.NEW_USER_BONUS_POINTS || '100', 10),
-  registerBonusPoints: parseInt(process.env.REGISTER_BONUS_POINTS || '2000', 10),
+  registerBonusPoints: parseInt(process.env.REGISTER_BONUS_POINTS || '5000', 10),
 
   rateLimit: {
     windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10), // 15 minutes

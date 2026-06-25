@@ -39,7 +39,6 @@ interface ChatCompletionRequest {
   max_tokens?: number;
   top_p?: number;
   stream?: boolean;
-  timeout?: number; // 自定义超时（毫秒），默认 120000
 }
 
 interface ChatCompletionResponse {
@@ -97,7 +96,7 @@ export class KegeAIService {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${currentToken}`
           },
-          timeout: request.timeout || 120000 // 默认120秒，导演分析等长任务可传更大值
+          timeout: 120000 // 120秒超时
         }
       );
 

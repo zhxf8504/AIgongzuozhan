@@ -113,24 +113,7 @@ export async function generateBlendEnhanced(req: BlendRequest): Promise<BlendRes
       }
     }
 
-    // 2c. 深度图
-    const depthBinding = req.prompt.resolvedBindings.depthMap;
-    let depthImageIndex = -1;
-    if (depthBinding) {
-      const depthImg = imageMap.get(depthBinding.imageAssetId);
-      if (depthImg) {
-        depthImageIndex = orderedImages.length;
-        orderedImages.push({
-          buffer: depthImg.buffer,
-          mimeType: depthImg.mimeType,
-          assetId: depthBinding.imageAssetId,
-          label: req.images.find(i => i.id === depthBinding.imageAssetId)?.label || '深度图',
-          role: 'depth_map',
-        });
-      }
-    }
-
-    // 2d. 站位图
+    // 2c. 站位图
     const positionBinding = req.prompt.resolvedBindings.positionView;
     let positionImageIndex = -1;
     if (positionBinding) {
@@ -143,6 +126,23 @@ export async function generateBlendEnhanced(req: BlendRequest): Promise<BlendRes
           assetId: positionBinding.imageAssetId,
           label: req.images.find(i => i.id === positionBinding.imageAssetId)?.label || '站位图',
           role: 'position_view',
+        });
+      }
+    }
+
+    // 2d. 深度图
+    const depthBinding = req.prompt.resolvedBindings.depthMap;
+    let depthImageIndex = -1;
+    if (depthBinding) {
+      const depthImg = imageMap.get(depthBinding.imageAssetId);
+      if (depthImg) {
+        depthImageIndex = orderedImages.length;
+        orderedImages.push({
+          buffer: depthImg.buffer,
+          mimeType: depthImg.mimeType,
+          assetId: depthBinding.imageAssetId,
+          label: req.images.find(i => i.id === depthBinding.imageAssetId)?.label || '深度图',
+          role: 'depth_map',
         });
       }
     }

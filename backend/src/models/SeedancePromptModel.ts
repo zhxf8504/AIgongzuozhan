@@ -86,23 +86,6 @@ export class SeedancePromptModel {
   }
 
   /**
-   * v3.12.0 新增：按 projectId+episode 删除旧记录
-   * 用于阶段三重新生成前的显式覆盖（蓝图决策 1：旧数据全量覆盖）
-   * 返回被删除的行数
-   */
-  static async deleteByEpisode(
-    projectId: number,
-    episode: string
-  ): Promise<number> {
-    const query = `
-      DELETE FROM seedance_prompts
-      WHERE project_id = $1 AND episode = $2
-    `;
-    const result = await pool.query(query, [projectId, episode]);
-    return result.rowCount ?? 0;
-  }
-
-  /**
    * 更新审核状态
    */
   static async updateReviewStatus(

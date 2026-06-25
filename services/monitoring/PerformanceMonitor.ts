@@ -128,7 +128,7 @@ class PerformanceMonitor {
   /**
    * 任务失败
    */
-  failTask(taskId: string, errorMessage: string, errorType: 'network' | 'api' | 'timeout' | 'validation' | 'content_policy' | 'unknown' = 'unknown'): void {
+  failTask(taskId: string, errorMessage: string, errorType: 'network' | 'api' | 'timeout' | 'validation' | 'unknown' = 'unknown'): void {
     if (!this.state.enabled) return;
 
     const metric = this.state.activeTasks.get(taskId);

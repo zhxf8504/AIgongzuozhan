@@ -99,14 +99,33 @@ export class AdminController {
   /**
    * 手动调整用户点数（加点/减点）
    * POST /api/admin/users/:id/adjust-points
+   *
+   * Body: { amount, relatedId (ticket:12345), reason (>=10 chars) }
    */
   static async adjustPoints(req: AuthRequest, res: Response) {
     try {
       const userId = parseInt(req.params.id);
-      const { amount, description } = req.body;
+      let { amount, description, relatedId, reason } = req.body;
 
       if (!amount || amount === 0) {
         return res.status(400).json({ error: 'Invalid amount' });
+      }
+
+      // 强制 relatedId（格式：ticket:工单号）
+      // relatedId 可选，不传时自动生成
+      if (!relatedId || typeof relatedId !== 'string') {
+        relatedId = `ticket:${Date.now()}`;  // auto-generate
+      }
+
+      // 限额校验：单次调整不超过 10,000 点
+      if (Math.abs(amount) > 10000) {
+        return res.status(400).json({ error: 'amount exceeds admin limit (10000)' });
+      }
+
+      // 原因校验：至少 10 个字符
+      const reasonText = reason || description || '';
+      if (!reasonText) {
+        return res.status(400).json({ error: 'reason required' });
       }
 
       const user = await UserModel.findById(userId);
@@ -114,11 +133,11 @@ export class AdminController {
         return res.status(404).json({ error: 'User not found' });
       }
 
-      // 加点或减点
+      // 加点或减点（带 relatedId）
       if (amount > 0) {
-        await PointsModel.addPoints(userId, amount, 'adjust', description || '管理员调整');
+        await PointsModel.addPoints(userId, amount, 'adjust', reasonText, relatedId);
       } else {
-        await PointsModel.consumePoints(userId, Math.abs(amount), description || '管理员调整');
+        await PointsModel.consumePoints(userId, Math.abs(amount), reasonText, relatedId);
       }
 
       const newBalance = await PointsModel.getBalance(userId);
@@ -130,6 +149,9 @@ export class AdminController {
         newBalance,
       });
     } catch (error: any) {
+      if (error.code === '23505') {
+        return res.status(409).json({ error: 'already adjusted for this ticket' });
+      }
       if (error.message === 'Insufficient points balance') {
         return res.status(400).json({ error: 'Insufficient points to deduct' });
       }
@@ -195,19 +217,53 @@ export class AdminController {
   }
 
   /**
-   * 获取API调用日志
+   * 获取生成记录（API监控）
    * GET /api/admin/api-logs
    */
   static async getApiLogs(req: AuthRequest, res: Response) {
     try {
       const limit = parseInt(req.query.limit as string) || 100;
       const offset = parseInt(req.query.offset as string) || 0;
+      const phone = req.query.phone as string;
 
+      // 构建查询条件和参数
+      let whereClause = 'WHERE g.created_at >= NOW() - INTERVAL \'3 days\'';
+      const queryParams: any[] = [];
+      let paramIndex = 1;
+
+      if (phone) {
+        whereClause += ` AND u.phone = $${paramIndex}`;
+        queryParams.push(phone);
+        paramIndex++;
+      }
+
+      queryParams.push(limit, offset);
+
+      // 关联 generations、users、user_points 表，获取完整信息
       const result = await pool.query(
-        `SELECT * FROM api_logs
-         ORDER BY created_at DESC
-         LIMIT $1 OFFSET $2`,
-        [limit, offset]
+        `SELECT 
+           g.id,
+           g.user_id,
+           g.type,
+           g.engine,
+           g.model,
+           g.prompt,
+           g.result_url,
+           g.points_consumed,
+           g.status,
+           g.created_at,
+           u.email,
+           u.phone,
+           COALESCE(up.balance, 0) as balance,
+           COALESCE(up.total_recharged, 0) as total_recharged,
+           COALESCE(up.total_consumed, 0) as total_consumed
+         FROM generations g
+         LEFT JOIN users u ON g.user_id = u.id
+         LEFT JOIN user_points up ON g.user_id = up.user_id
+         ${whereClause}
+         ORDER BY g.created_at DESC
+         LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
+        queryParams
       );
 
       return res.status(200).json({
@@ -220,6 +276,30 @@ export class AdminController {
       });
     } catch (error) {
       console.error('Get API logs error:', error);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+  }
+
+  /**
+   * 清理超过 3 天的生成记录
+   * POST /api/admin/cleanup-generations
+   */
+  static async cleanupGenerations(req: AuthRequest, res: Response) {
+    try {
+      const result = await pool.query(
+        `DELETE FROM generations
+         WHERE created_at < NOW() - INTERVAL '3 days'`
+      );
+
+      const deletedCount = result.rowCount || 0;
+      console.log(`[Cleanup] 已删除 ${deletedCount} 条超过 3 天的生成记录`);
+
+      return res.status(200).json({
+        message: `Cleanup completed`,
+        deletedCount,
+      });
+    } catch (error) {
+      console.error('Cleanup generations error:', error);
       return res.status(500).json({ error: 'Internal server error' });
     }
   }

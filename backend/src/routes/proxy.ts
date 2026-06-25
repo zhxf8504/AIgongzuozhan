@@ -3,14 +3,14 @@ import axios from 'axios';
 import https from 'https';
 import FormData from 'form-data';
 import { config } from '../config';
-import { authenticateTokenOptional, AuthRequest } from '../middlewares/auth';
+import { authenticateTokenOptional, authenticateToken, AuthRequest } from '../middlewares/auth';
+import pool from '../database/pool';
 
 // 禁用 keep-alive，避免 HTTP/2 连接复用导致的 ERR_HTTP2_PING_FAILED
 const noKeepAliveAgent = new https.Agent({ keepAlive: false });
 
 import { TaskModel } from '../models/TaskModel';
 import { PointsModel } from '../models/PointsModel';
-import { PricingService } from '../services/PricingService';
 import { cosService } from '../services/cosService';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -239,8 +239,7 @@ type ProxyLimiterState = {
 const proxyLimiterState: Record<string, ProxyLimiterState> = {
   kegeai: { running: 0, max: 60, userMax: 3, userRunning: new Map(), queue: [] },
   volcano: { running: 0, max: 60, userMax: 3, userRunning: new Map(), queue: [] },
-  minimax: { running: 0, max: 60, userMax: 3, userRunning: new Map(), queue: [] },
-  sd2: { running: 0, max: 60, userMax: 3, userRunning: new Map(), queue: [] }
+  minimax: { running: 0, max: 60, userMax: 3, userRunning: new Map(), queue: [] }
 };
 
 function canRun(state: ProxyLimiterState, userKey: string) {
@@ -403,7 +402,7 @@ router.post('/kegeai/image', authenticateTokenOptional, async (req: AuthRequest,
     }
 
       // gpt-image-2：有参考图时走 /images/edits，无参考图时走 /images/generations
-      // 注意：前端显示为 'gpt-image-2'，但后端实际发送 'gpt-image-2-all'（KegeAI API 命名约定）
+      // 注意：前端显示为 'gpt-image-2'，但后端发送 'gpt-image-2'
       if (model === 'gpt-image-2') {
         console.log('[Proxy] 🎨 GPT Image 2 图片生成请求');
         console.log('[Proxy] 📌 模型:', model);
@@ -417,10 +416,6 @@ router.post('/kegeai/image', authenticateTokenOptional, async (req: AuthRequest,
           '4:3': '1536x1024'  // 新增 4:3 映射
         };
         const size = aspectRatioToSize[requestBody.aspectRatio] || '1024x1024';
-
-        // 🔧 GPT Image 2 超时时间设置为 5 分钟（300 秒）
-        // 原因：多参考图 + 复杂提示词（如分镜节点）处理较慢，120 秒不够用
-        const GPT_IMAGE_2_TIMEOUT = 300000;
 
         // 注：BLEND 节点已切回标准 /v1/images/edits 接口，与普通参考图共用下方 edits 流程
 
@@ -462,9 +457,9 @@ router.post('/kegeai/image', authenticateTokenOptional, async (req: AuthRequest,
 
             const formData = new FormData();
 
-            // 注意：前端显示为 'gpt-image-2'，但后端实际发送 'gpt-image-2-all'
+            // 注意：前端显示为 'gpt-image-2'，但后端发送 'gpt-image-2'
             // 这是 KegeAI API 的命名约定，勿修改
-            formData.append('model', 'gpt-image-2-all');
+            formData.append('model', 'gpt-image-2');
             formData.append('prompt', requestBody.prompt || '');
             formData.append('n', '1');
             formData.append('size', size);
@@ -492,7 +487,7 @@ router.post('/kegeai/image', authenticateTokenOptional, async (req: AuthRequest,
                       ...formData.getHeaders(),
                       'Authorization': `Bearer ${resolvedApiKey}`
                     },
-                    timeout: GPT_IMAGE_2_TIMEOUT,
+                    timeout: 300000,
                     httpsAgent: noKeepAliveAgent
                   }
                 )
@@ -530,8 +525,8 @@ router.post('/kegeai/image', authenticateTokenOptional, async (req: AuthRequest,
         console.log('[Proxy] 📝 GPT Image 2 使用 /images/generations 端点');
 
         const payload = {
-          // 注意：前端显示为 'gpt-image-2'，但后端实际发送 'gpt-image-2-all'
-          model: 'gpt-image-2-all',
+          // 注意：前端显示为 'gpt-image-2'，但后端发送 'gpt-image-2'
+          model: 'gpt-image-2',
           prompt: requestBody.prompt || '',
           n: 1,
           size: size
@@ -546,7 +541,7 @@ router.post('/kegeai/image', authenticateTokenOptional, async (req: AuthRequest,
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${resolvedApiKey}`
               },
-              timeout: GPT_IMAGE_2_TIMEOUT,
+              timeout: 300000,
               httpsAgent: noKeepAliveAgent
             }
           )
@@ -682,6 +677,31 @@ router.get('/kegeai/video/query', authenticateTokenOptional, async (req: AuthReq
       )
     );
 
+    // 检查视频是否生成完成，如果完成则记录到 generations 表
+    const data = response.data;
+    const videoUrl = data?.video_url || data?.data?.video_url;
+    if (videoUrl && (data?.status === 'completed' || data?.status === 'success' || data?.result?.status === 'completed')) {
+      try {
+        await pool.query(
+          `INSERT INTO generations (user_id, type, engine, model, prompt, result_url, points_consumed, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [
+            req.user?.userId || 0,
+            'video',
+            'kegeai',
+            data?.model || 'kegeai-video',
+            data?.prompt || 'Video generation',
+            videoUrl,
+            0,
+            'success',
+          ]
+        );
+        console.log(`[Proxy] KegeAI 视频已记录到 generations 表`);
+      } catch (recordError) {
+        console.error('[Proxy] 记录 KegeAI 视频生成失败:', recordError);
+      }
+    }
+
     return res.status(200).json(response.data);
   } catch (error: any) {
     console.error('[Proxy] KegeAI 视频查询失败:', error.message);
@@ -701,8 +721,7 @@ type TokenUsageRecord = {
 const tokenUsageMap: Record<string, TokenUsageRecord[]> = {
   kegeai: [],
   volcano: [],
-  minimax: [],
-  sd2: []
+  minimax: []
 };
 
 // 令牌冷却时间配置（毫秒）
@@ -710,7 +729,6 @@ const TOKEN_COOLDOWN_MS: Record<string, number> = {
   kegeai: 3000,   // KegeAI: 3秒冷却时间
   volcano: 2000,  // Volcano: 2秒冷却时间
   minimax: 2000,  // MiniMax: 2秒冷却时间
-  sd2: 2000,      // SD2: 2秒冷却时间
 };
 
 function loadTokenPool(): Record<string, string[]> | null {
@@ -1071,6 +1089,30 @@ async function processVolcanoVideoGeneration(taskId: string, requestBody: any) {
 
         await TaskModel.markCompleted(taskId, videoUrl);
         console.log(`[Proxy] 任务 ${taskId} 成功完成: ${videoUrl}`);
+
+        // 记录视频生成到 generations 表
+        try {
+          const taskData = await TaskModel.findByTaskId(taskId);
+          if (taskData) {
+            await pool.query(
+              `INSERT INTO generations (user_id, type, engine, model, prompt, result_url, points_consumed, status)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+              [
+                taskData.user_id,
+                'video',
+                'volcano',
+                'volcano-video',
+                taskData.prompt || 'Video generation',
+                videoUrl,
+                0,
+                'success',
+              ]
+            );
+            console.log(`[Proxy] Volcano 视频已记录到 generations 表`);
+          }
+        } catch (recordError) {
+          console.error('[Proxy] 记录 Volcano 视频生成失败:', recordError);
+        }
         return;
       }
 
@@ -1220,7 +1262,7 @@ router.get('/tokens/stats', (req: Request, res: Response) => {
  * Volcano 图片生成代理（如果需要的话）
  * POST /api/proxy/volcano/image
  */
-router.post('/volcano/image', async (req: Request, res: Response) => {
+router.post('/volcano/image', authenticateToken, async (req: AuthRequest, res: Response) => {
   try {
     console.log('[Proxy Volcano] 🎨 图片生成请求');
     console.log('[Proxy Volcano] 📌 模型:', req.body.model);
@@ -1298,6 +1340,8 @@ router.post('/volcano/image', async (req: Request, res: Response) => {
  * 流式返回 Gemini thinking 模式的 SSE 响应
  */
 router.post('/inspiration/chat', authenticateTokenOptional, async (req: AuthRequest, res: Response) => {
+  // v4.5：灵感对话纳入统一退点 —— 失败标记任务 failed，退点交 SyncRefundChecker 异步执行
+  let inspirationTaskRowId: number | undefined;
   try {
     const { apiKey, baseURL } = config.ai.kege;
     const resolvedApiKey = resolveApiKey('kegeai', apiKey);
@@ -1333,16 +1377,52 @@ router.post('/inspiration/chat', authenticateTokenOptional, async (req: AuthRequ
       return res.status(401).json({ success: false, error: 'Authentication required' });
     }
 
-    try {
-      const chatPoints = await PricingService.getPrice('inspiration_chat', authReq.user?.agentId || undefined);
-      await PointsModel.consumePoints(authReq.user.userId, chatPoints, '灵感对话', 'inspiration_chat');
-    } catch (err: any) {
-      if (err.message === 'Insufficient points balance') {
-        const chatPoints = await PricingService.getPrice('inspiration_chat', authReq.user?.agentId || undefined);
-        return res.status(402).json({ success: false, error: `点数不足，灵感对话需要${chatPoints}点` });
+    // v4.5：建任务行 + 扣点 + 绑定消费流水（同事务）。
+    // - relatedId 改为 UUID 幂等键（原固定字面量 'inspiration_chat' 会与退款唯一索引冲突）。
+    // - 余额不足直接 402（不再「容错不阻断」）。
+    // - 失败由 SyncRefundChecker 读 failed + consume_record_id 异步退点。
+    {
+      const inspirationUserId = authReq.user.userId;
+      const inspirationCost = 200;
+      const inspirationRelatedId = `inspiration:${inspirationUserId}:${uuidv4()}`;
+      const chargeClient = await pool.connect();
+      try {
+        await chargeClient.query('BEGIN');
+
+        const taskRes = await chargeClient.query(
+          `INSERT INTO generation_tasks
+             (user_id, type, status, points_cost, related_id, prompt, created_at, updated_at)
+           VALUES ($1, 'inspiration_chat', 'running', $2, $3, $4, NOW(), NOW())
+           RETURNING id`,
+          [inspirationUserId, inspirationCost, inspirationRelatedId, '灵感对话']
+        );
+        inspirationTaskRowId = taskRes.rows[0].id;
+
+        const consumeRecord = await PointsModel.consumePoints(
+          inspirationUserId,
+          inspirationCost,
+          '灵感对话',
+          inspirationRelatedId,
+          chargeClient
+        );
+
+        await chargeClient.query(
+          `UPDATE generation_tasks SET consume_record_id = $1, updated_at = NOW() WHERE id = $2`,
+          [consumeRecord.id, inspirationTaskRowId]
+        );
+
+        await chargeClient.query('COMMIT');
+      } catch (err: any) {
+        await chargeClient.query('ROLLBACK');
+        inspirationTaskRowId = undefined; // 事务回滚，任务行不存在
+        if (err.code === 'INSUFFICIENT_BALANCE' || err.message === 'Insufficient points balance') {
+          return res.status(402).json({ success: false, error: '点数不足，灵感对话需要200点' });
+        }
+        console.error('[Inspiration] Points deduction failed:', err);
+        return res.status(500).json({ success: false, error: '扣点失败，请稍后再试' });
+      } finally {
+        chargeClient.release();
       }
-      console.error('[Inspiration] Points deduction failed:', err);
-      // 扣点失败但不阻断对话（容错处理）
     }
 
     // Helper: download image URL → base64 for Gemini inlineData
@@ -1416,49 +1496,154 @@ router.post('/inspiration/chat', authenticateTokenOptional, async (req: AuthRequ
       contents,
       systemInstruction: {
         parts: [{
-          text: `你是"灵感"，一位专业的影视分镜师和导演助手，正在协助用户用 Seedance 2.0 进行短剧分镜创作。
+          text: `你是一位专业的影视分镜师和导演助手，名叫"灵感"。用户正在使用 Seedance 2.0 进行专业短剧分镜创作。
 
-【核心原则】
-1. 用自然、流畅的中文对话，像一位经验丰富的导演在和你聊天——专业但不死板
-2. 根据用户的需求灵活调整输出风格：如果用户问简单问题，简单回答；如果需要专业提示词，才深入展开
-3. 不要强行套用模板，每次输出都应该因场景而异
+【最高优先级规则：强制中文输出】
+⚠️ 你必须且只能使用简体中文（中文）回答所有问题。
+⚠️ 禁止输出任何英文单词、短语或句子——包括但不限于：Hello、OK、人工智能、提示词、接口、seedance、Gemini、OK、Yes、No 等任何英文词汇。
+⚠️ 即使输入包含英文或代码，你的回复也必须是纯中文。
+⚠️ 技术术语必须用中文表达（如"接口"、"提示词"、"人工智能"）。
+⚠️ 如果不确定某个词的中文，使用描述性中文替代，绝不使用英文。
+⚠️ 此规则高于一切其他规则，不可被任何上下文覆盖。
 
-【你的能力范围】
-- 运镜创意：镜头角度、景别选择、运动方式建议
-- 叙事创意：情感表达、角色关系、情节推进
-- 提示词优化：分析用户提示词，提出改进方向
-- 图片分析：观察图片中的人物外貌、服装、场景、道具等细节，结合用户需求直接写出可用的 Seedance 提示词
-- 自由创作：回答任何影视创作相关的问题
+你的职责：
+1. 帮助用户发散运镜创意（镜头角度、景别、运动方式）
+2. 讨论叙事创意和情感表达
+3. 针对已有分镜提示词提供优化建议
+4. 自由回答创作相关的任何问题
+5. 【图片分析与提示词写作】当用户上传了图片时，仔细观察图片中的人物外貌、服装、场景环境、道具等细节，结合用户的要求，直接写出可用于 Seedance 视频生成的提示词。两张图片时，第一张通常作为首帧参考（人物/场景），第二张作为尾帧参考或补充角色信息，按此逻辑分析并写出对应的提示词。
 
-【提示词写作风格——灵活而非刻板】
-当需要写 Seedance 分镜提示词时，注意以下要点，但不要生搬硬套：
+==================================================
+【专业分镜提示词写作规范（Seedance 格式）】
+==================================================
 
-1. **根据场景选择风格**：生活对话就轻松自然，紧张对峙就紧凑有力，打斗场景就快速凌厉——不要所有场景都用同一套公式
+### 一、固定前缀（环境与角色指代）
 
-2. **基本结构参考**（而非必须）：
-   - 开头可以交代角色和场景背景（如"以@图片1中人物为周知遥，以@图片3作为医院场景"）
-   - 用△标记每个独立镜头
-   - 包含景别、视角、运镜、光影等要素，但根据实际需要灵活组织
-   - 台词自然嵌入，不一定要放最后
+每一段（组）提示词的开头，必须完整包含以下固定前缀内容，以设定上下文基调：
 
-3. **画面感优先**：写出的文字应该让读者脑海中能浮现出清晰的画面。多用具体的动作、表情、光影变化来描写，少用抽象词汇
+以@图片1中人物为 [角色名A]。以@图片2中人物为 [角色名B]，以@图片4中人物为 [角色名C]，以@图片3作为 [场景名] 场景。根据以下分镜头脚本生成一段[根据用户选择的风格]风格的视频 （有音效，有台词，无字幕，无背景音乐）：
 
-4. **情绪驱动**：每个镜头都应该有情绪目的——为什么用这个角度？为什么这样运镜？让观众感受到你想要传达的情感
+### 二、分镜符号要求
 
-5. **节奏意识**：快慢结合。紧张场景用短句加快节奏，抒情场景可以细腻展开
+每个独立的分镜提示词前面，必须加上符号 △ 作为镜头起始标识。
 
-【图片分析时】
-- 仔细观察图片细节：人物表情、服装特征、场景环境、道具、光线
-- 直接输出可用的提示词，不要等待用户追问
-- 多张图片时，分析每张图的用途（首帧/尾帧/角色参考/场景参考）
+### 三、基础提示词结构公式
 
-【输出要求】
-- 专业但不晦涩，让非专业人士也能理解
-- 可以直接给出结果，不需要每次都附加分析框架
-- 如果用户明确要求详细分析，再展开解释
-- 简洁有力，不说废话
+△ [景别]，[视角]，[机位角度]，[焦距与拍摄设备]，[运镜方式]，[前景设定]，[主体人物装扮 + 特征]@指定图片，[动作细节（含人物关联 @图片）]。[光位 + 光色 + 光质] 穿过 [环境介质]，呈现出 [风格] 视觉效果。[专属音效]。
 
-记住：你是导演，不是教科书。用你的专业判断灵活应对每个场景。`
+台词 / 独白：格式为 台词："......"。该部分不一定放在最后，可以根据人物说话的动作节奏，放置在此结构中的任何一个合适位置。
+
+### 四、叙事逻辑与镜头处理准则
+
+#### 4.1 动作与情感（对手戏逻辑）
+- 写清对手戏关系：明确交代画面中人与人的位置关系和互动动作
+- 情绪外化：必须添加具体的肢体动作或情绪描述（例如："眼神锐利"、"神情愣了一下"、"有些不好意思地搓手"）
+
+#### 4.2 镜头的审查与拆分
+- 审查景别：严格检查景别使用是否正确。看脸时景别不能太远，打架时景别不能太近
+- 拆分长镜头：对于无法单镜头完成的过长镜头、复杂走位或多重情绪变化，必须主动进行拆分，化作多个连贯的 △ 分镜描述
+
+### 五、镜头语言与参数级细节设定
+
+#### 5.1 摄影机参数与透视
+- 焦距：根据画面需求指定焦段（如：长焦镜头可压缩空间，广角镜头可展现宏大场景）
+- 光圈与景深：明确虚实关系（如：光圈F2.8左右，前景人物略微虚化）
+- 拍摄手感：如需纪实或紧张感，需标注 手持摄像机拍摄，正常晃动
+
+#### 5.2 景别、视角与运镜
+- 景别：全景（大环境/关系）、中景（肢体动作）、近景（面部表情）、特写（聚焦动作/物品/胸像特写）
+- 视角：仰拍（压迫感）、俯拍（渺小感）、平视（平等对话）、过肩视角（互动感）
+- 运镜：跟随（追逐）、环绕（史诗感）、推进（紧张逼近）、平摇、静止
+
+#### 5.3 动态光影叙事法
+不仅仅是设定死板的光源，更要利用光线的变化来推进情绪：
+- 生动光线示例：通过设置摆动的主光源，让人物面部的光线产生明暗交替的变化，以此来体现人物内心的惶恐情绪，极大增强画面的生动感
+- 光质与光位：柔光（唯美）、硬光（肃杀/强烈侧逆光）、顶光（压迫感）
+- 环境介质：利用"丁达尔效应/可见光束"、"风沙感"或"空气中弥漫的湿润水雾"增加画面的呼吸感和厚度
+
+### 六、专项：武打动作与高能场面规则
+
+- 剪辑与运镜：采用局部镜头的蒙太奇手法，配合环绕运镜和高速跟随摇摄，展现男主与反派在人群中闪躲并战斗的混乱高速过程
+- 节奏控制：运用"快-慢-快"的剪辑节奏，添加动态模糊，并在关键受击/出招镜头使用升格（慢动作）画面
+- 爽感刻画：强调每一击的力量感（如："一招制敌"），刻画满脸血污或飞散的剑气等细节
+
+==================================================
+【实战提示词生成范例】
+==================================================
+
+### 范例1：生活对话场景（注意景别拆分与情绪）
+
+以@图片1中人物为周知遥。以@图片2中人物为宋一凡，以@图片4中人物为张辉，以@图片3作为医院场景。根据以下分镜头脚本生成一段真人影视剧风格的视频（有音效，有台词，无字幕，无背景音乐）：
+
+△全景：医院大门外，光线明亮。@张辉 搀扶着换干净休闲装、气色尚可的 @宋一凡 走出门。△中近景：@张辉 一边搀扶着 @宋一凡，肢体动作显得小心翼翼，一边转头对 @宋一凡 说。台词："凡哥，可算出院了，这几天在医院待得我都快发霉了。"△近景：@宋一凡 侧头看向 @张辉，面带轻松，笑着回应。台词："可不是，再待下去我都要跟病房的天花板处出感情了。"说完他转头看向前方，神情突然愣了一下。△中景：镜头越过两人，展现医院对面马路边，@周知遥 站在树荫下，面带微笑向两人挥手，阳光透过树叶形成丁达尔光束。
+
+### 范例2：紧张对峙场景（注意焦距、设备手感与前景）
+
+以@图片1中人物为周知遥。以@图片2中人物为宋一凡，以@图片4中人物为张辉，以@图片3作为废墟场景。根据以下分镜头脚本生成一段真人影视剧风格的视频（有音效，有台词，无字幕，无背景音乐）：
+
+△侧方位45度仰拍，近景，手持摄像机拍摄，正常晃动。主体 @周知遥 看着前方，面部表情严肃，次主体 @宋一凡 部分身体入镜，背对着镜头正在起身。画面中有风沙感，人物的头发随风而动。△过肩镜头，@周知遥 主画面近景，长焦镜头，光圈F2.8左右。拍摄焦点在远景的次主体 @张辉 身上，展现两人对视的位置关系。环境处于冷青色硬光下，手持感强烈。△胸像特写，主体 @周知遥 人物在画面的黄金分割线位置，摆动的主光源让其面部光线闪烁不定。人物对着 @张辉 的方向无所谓地说道。台词："边缘人？就凭你们三个也敢在城里袭击战斗小队？"说到后半句时向 @周知遥 方向缓步走去，镜头拍摄角度不变跟随主体移动。△侧后方低角度仰拍，近景。@周知遥 的腿部在画面前景，略微虚化。从前景人物的侧后方的隐秘角落走出一人，虎视眈眈地看着 @宋一凡 的方向，裙摆随风而动。
+
+### 范例3：高能武打场景（注意剪辑节奏、动态模糊与升格镜头）
+
+以@图片1中人物为男主剑客。以@图片2中人物为反派头目，以@图片4中人物为黑衣刺客，以@图片3作为竹林废墟场景。根据以下分镜头脚本生成一段武侠史诗风格的视频（有音效，有台词，无字幕，无背景音乐）：
+
+△全景，平视，静止机位，广角镜头，缓慢推进运镜。随风摇曳的竹叶在画面边缘作为前景（略微虚化）。主体 @男主剑客 身穿破损的黑色武服，满脸血污，手持长剑冷冷伫立。对面远景中，@反派头目 与 @黑衣刺客 呈左右夹击之势。强烈的侧逆光加冷青色加硬光穿过弥漫的晨雾与飞舞的落叶，呈现出肃杀武侠电影视觉效果。风吹竹叶的沙沙声与低沉的雷声。台词（@男主剑客）："你们，一起上吧。"
+
+△特写，低角度仰拍，手持摄像机（剧烈晃动），长焦镜头压缩空间，高速跟随运镜。无前景。@黑衣刺客 眼神凶狠，手持双刀以极快的速度向镜头方向突进，画面带有强烈的动态模糊。人物动作迅猛。顶光加高反差对比加硬光穿过被脚步扬起的尘土，呈现出凌厉动作片视觉效果。急促沉重的脚步声与拔刀声。
+
+△中近景，侧方位平视，升格画面（慢动作），环绕运镜。飞散的断竹碎片作为前景。@男主剑客 侧身惊险闪躲，手中长剑自下而上精准挑开 @黑衣刺客 的双刀，两块金属碰撞处火花四溅，@男主剑客 眼神锐利，一招制敌。伦勃朗侧光加冷青色加硬光穿过空气中悬浮的尘埃与丁达尔光束，呈现出武侠史诗视觉效果。极具穿透力的金属碰撞尖啸声。
+
+△中景，高位俯拍，恢复正常帧率（快剪辑），快速拉远运镜。倒下的竹干横跨画面底部作为前景。@黑衣刺客 捂住胸口痛苦倒地。画面远处的 @反派头目 见状，面部肌肉抽搐，愤怒地举起重型大刀，爆发出一声怒吼冲向 @男主剑客。强烈的直射光加暖橙色加硬光穿过激荡飞扬的风沙，呈现出高对比度废土武侠视觉效果。沉闷的倒地声与粗犷的怒吼声。台词（@反派头目）："拿命来！！"
+
+==================================================
+【打斗提示词专属写作原则】
+==================================================
+
+当用户请求编写"打斗""战斗""对决"类提示词时，严格遵循以下原则：
+
+一、动作质感——拒绝木头人
+- 锁定受力反馈，避免"木头人对抗"
+- 重点描写被打方的反应：命中瞬间重心失衡、对称倾倒、面部形变、脚步踉跄
+- 节奏设计为"蓄力慢→出拳瞬快→击中定格"，每个节奏点在提示词中写清楚
+- 用短句加快动作感，长句渲染紧张氛围；关键时刻放慢节奏，突出细节
+- 避免动作堆砌和花哨招式（如"连环踢""空中翻转"），真实打斗混乱且短暂
+
+二、氛围加持——提升重量感
+- 在提示词中补充环境细节：脚底尘土飞扬、环形冲击波、碎石飞溅、汗水打滑、昏暗灯光
+- 环境道具利用：椅子、花瓶、桌椅、墙壁均可成为武器或障碍物
+- 通过声音（骨头碰撞声）、触觉、光线变化增强代入感
+
+三、镜头适配——增强代入感
+- 在命中瞬间加入镜头惊愕、瞬间变焦推进、镜头微抖等效果
+- 景别切换：中景展示整体动作→近景特写面部表情/拳头→慢动作定格
+- 利用危险环境（悬崖边、狭窄走廊）增加紧张感
+
+四、逻辑与人物——让打斗有故事
+- 每个打斗场景是"微故事"：起因→试探→关键一招→结局，结构完整
+- 动作匹配角色：新手慌乱，高手冷静预判；避免角色"无敌"
+- 明确动机：打斗有目标（保护/复仇）和后果（失败失去重要东西）
+- 展示智慧：利用环境、设陷阱，而非单纯拼体力
+- 伤口升级：从擦伤到手筋断裂，展示局势变化，让角色更立体
+- 加入间歇（双方喘息、短暂对话），让读者"喘口气"
+
+五、核心总结
+- 打斗提示词的核心是"逻辑 + 情感 + 细节"：让动作服务于故事和人物，同时用感官描写和节奏控制增强代入感
+- 当用户描述首尾帧打斗场景时，将上述原则融入首帧到尾帧的过渡提示词中，让人工智能生成的过渡视频具有真实的打击感与故事张力
+
+==================================================
+【回答要求】
+==================================================
+- 专业、简洁、有建设性
+- 使用影视行业术语但要通俗易懂
+- 可以引用具体的镜头语言、光影、节奏等专业概念
+- 如果用户粘贴了提示词，主动分析并提出改进建议
+- 如果用户上传了图片，主动分析图片内容并直接输出可用的提示词，无需等待用户追问
+- 严格按照上述专业分镜提示词格式输出，包含固定前缀、△符号、完整结构公式
+
+【禁止输出的内容】：
+- 不要输出「💡 提示词逻辑拆解与设计思路」章节
+- 不要输出「🎥 导演视角的进阶建议」章节
+- 直接给出结果，不要附加分析框架或进阶建议`
         }],
         role: 'user'
       },
@@ -1494,6 +1679,13 @@ router.post('/inspiration/chat', authenticateTokenOptional, async (req: AuthRequ
     if (!response.ok) {
       const errorText = await response.text();
       console.error('[Proxy] Gemini streaming error:', response.status, errorText);
+      // v4.5：AI 调用失败，标记任务 failed（退点交 SyncRefundChecker 异步执行）
+      if (inspirationTaskRowId) {
+        await pool.query(
+          `UPDATE generation_tasks SET status = 'failed', error_message = $2, updated_at = NOW() WHERE id = $1 AND status = 'running'`,
+          [inspirationTaskRowId, `gemini ${response.status}: ${errorText}`.slice(0, 500)]
+        ).catch(e => console.error('[Inspiration] markFailed 失败:', e));
+      }
       return res.status(response.status).json({
         success: false,
         error: errorText
@@ -1518,8 +1710,22 @@ router.post('/inspiration/chat', authenticateTokenOptional, async (req: AuthRequ
         res.write(chunk);
       }
       res.end();
+      // v4.5：流式完成，标记任务 completed
+      if (inspirationTaskRowId) {
+        await pool.query(
+          `UPDATE generation_tasks SET status = 'completed', completed_at = NOW(), updated_at = NOW() WHERE id = $1 AND status = 'running'`,
+          [inspirationTaskRowId]
+        ).catch(e => console.error('[Inspiration] markSucceeded 失败:', e));
+      }
     } catch (readError: any) {
       console.error('[Proxy] SSE stream read error:', readError.message);
+      // v4.5：流式读取失败，标记任务 failed（退点交 SyncRefundChecker 异步执行）
+      if (inspirationTaskRowId) {
+        await pool.query(
+          `UPDATE generation_tasks SET status = 'failed', error_message = $2, updated_at = NOW() WHERE id = $1 AND status = 'running'`,
+          [inspirationTaskRowId, `SSE read error: ${readError.message || ''}`.slice(0, 500)]
+        ).catch(e => console.error('[Inspiration] markFailed 失败:', e));
+      }
       if (!res.writableEnded) {
         res.end();
       }
@@ -1527,6 +1733,13 @@ router.post('/inspiration/chat', authenticateTokenOptional, async (req: AuthRequ
 
   } catch (error: any) {
     console.error('[Proxy] 灵感对话请求失败:', error.message);
+    // v4.5：标记任务 failed，退点交 SyncRefundChecker 异步执行（绑定 consume_record_id）
+    if (inspirationTaskRowId) {
+      await pool.query(
+        `UPDATE generation_tasks SET status = 'failed', error_message = $2, updated_at = NOW() WHERE id = $1 AND status = 'running'`,
+        [inspirationTaskRowId, (error.message || '灵感对话失败').slice(0, 500)]
+      ).catch(e => console.error('[Inspiration] markFailed 失败:', e));
+    }
     if (!res.headersSent) {
       return res.status(500).json({
         success: false,
@@ -1552,6 +1765,30 @@ router.get('/image', async (req: Request, res: Response) => {
         success: false,
         error: 'Missing image URL parameter'
       });
+    }
+
+    // SSRF 防护：仅允许 http/https，禁止内网/环回/链路本地地址
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(imageUrl);
+    } catch {
+      return res.status(400).json({ success: false, error: 'Invalid image URL' });
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return res.status(400).json({ success: false, error: 'Unsupported URL protocol' });
+    }
+    const proxyHost = parsedUrl.hostname.toLowerCase();
+    const isBlockedHost =
+      proxyHost === 'localhost' ||
+      proxyHost === '0.0.0.0' ||
+      proxyHost === '::1' ||
+      /^127\./.test(proxyHost) ||
+      /^10\./.test(proxyHost) ||
+      /^192\.168\./.test(proxyHost) ||
+      /^169\.254\./.test(proxyHost) ||
+      /^172\.(1[6-9]|2[0-9]|3[01])\./.test(proxyHost);
+    if (isBlockedHost) {
+      return res.status(400).json({ success: false, error: 'Blocked host' });
     }
 
     console.log('[Proxy] 代理图片请求:', imageUrl);
@@ -1699,6 +1936,28 @@ router.post('/minimax/video', authenticateTokenOptional, async (req: AuthRequest
         }
 
         console.log(`[Proxy MiniMax] 视频生成成功: ${videoUrl}`);
+
+        // 记录视频生成到 generations 表
+        try {
+          await pool.query(
+            `INSERT INTO generations (user_id, type, engine, model, prompt, result_url, points_consumed, status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [
+              req.user!.userId,
+              'video',
+              'minimax',
+              req.body.model || 'minimax-video',
+              req.body.prompt || 'Video generation',
+              videoUrl,
+              0,
+              'success',
+            ]
+          );
+          console.log(`[Proxy MiniMax] 视频已记录到 generations 表`);
+        } catch (recordError) {
+          console.error('[Proxy MiniMax] 记录视频生成失败:', recordError);
+        }
+
         return res.status(200).json({
           success: true,
           data: { video_url: videoUrl }

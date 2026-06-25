@@ -8,38 +8,6 @@ import { AuthRequest } from '../middlewares/auth';
 import pool from '../database/pool';
 import { smsService } from '../services/smsService';
 
-/**
- * 从请求的 Origin/Referer 中提取子域名前缀
- * 例如 https://zhangsan.juxian12345.cn → "zhangsan"
- */
-function extractAgentFromRequest(req: Request): string | null {
-  const origin = req.headers.origin || req.headers.referer || req.headers['x-subdomain'] || '';
-  const str = Array.isArray(origin) ? origin[0] : origin;
-  const match = str.match(/^https?:\/\/([^.]+)\.juxian12345\.cn/);
-  if (match && match[1] !== 'www' && match[1] !== 'api' && match[1] !== 'admin') {
-    return match[1];
-  }
-  return null;
-}
-
-/**
- * 绑定用户到分销商（如果该agent存在于agents表中）
- */
-async function bindUserToAgent(userId: number, agentId: string): Promise<void> {
-  try {
-    // 验证 agent 是否存在
-    const agentResult = await pool.query(
-      'SELECT agent_id FROM agents WHERE agent_id = $1 AND status = $2',
-      [agentId, 'approved']
-    );
-    if (agentResult.rows.length > 0) {
-      await pool.query('UPDATE users SET agent_id = $1 WHERE id = $2 AND agent_id IS NULL', [agentId, userId]);
-    }
-  } catch (e) {
-    console.error('⚠️ 绑定用户到分销商失败:', e);
-  }
-}
-
 interface VerifyCodeEntry {
   code: string;
   expiresAt: number;
@@ -207,12 +175,6 @@ export class AuthController {
         [JSON.stringify({ seedance: true }), user.id]
       );
 
-      // 子域名检测：绑定用户到分销商
-      const detectedAgent = extractAgentFromRequest(req);
-      if (detectedAgent) {
-        await bindUserToAgent(user.id, detectedAgent);
-      }
-
       // 初始化点数账户（初始余额为0）
       await PointsModel.initUserPoints(user.id, 0);
       // 赠送注册奖励点数
@@ -237,18 +199,8 @@ export class AuthController {
         }
       }
 
-      // 生成JWT Token（注册成功后自动登录）
-      const detectedAgentForToken = detectedAgent || undefined;
-      const token = JwtUtil.sign({
-        userId: user.id,
-        email: user.email,
-        role: user.role || 'user',
-        agentId: detectedAgentForToken,
-      });
-
       return res.status(201).json({
         message: 'Registration successful. Your account is activated.',
-        token,
         user: {
           id: user.id,
           email: user.email,
@@ -302,15 +254,11 @@ export class AuthController {
       // 获取点数余额
       const pointsBalance = await PointsModel.getBalance(user.id);
 
-      // JWT 携带用户已有的 agent_id（注册时已绑定，登录不再补绑）
-      const userAgentId = user.agent_id || undefined;
-
-      // 生成JWT Token（含 agentId）
+      // 生成JWT Token
       const token = JwtUtil.sign({
         userId: user.id,
         email: user.email,
         role: user.role,
-        agentId: userAgentId,
       });
 
       return res.status(200).json({

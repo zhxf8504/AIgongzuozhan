@@ -22,7 +22,7 @@ export class RenderTaskService {
   /**
    * 创建渲染任务
    */
-  async createTask(userId: number, nodeId: string, request: CreateTaskRequest): Promise<RenderTask> {
+  async createTask(userId: number, nodeId: string, request: CreateTaskRequest, pointsCost?: number): Promise<RenderTask> {
     const { inputKey, engine, params, idempotencyKey } = request;
 
     // 幂等性检查
@@ -66,9 +66,9 @@ export class RenderTaskService {
 
     // 保存任务记录到数据库
     const result = await this.pool.query<RenderTask>(
-      `INSERT INTO public.render_tasks
-       (user_id, node_id, engine, input_provider, input_key, status, progress, params, external_task_id, idempotency_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `INSERT INTO render_tasks
+       (user_id, node_id, engine, input_provider, input_key, status, progress, params, external_task_id, idempotency_key, points_cost)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        RETURNING *`,
       [
         userId,
@@ -81,6 +81,7 @@ export class RenderTaskService {
         JSON.stringify(params),
         submitResult.externalTaskId,
         idempotencyKey,
+        pointsCost ?? null,
       ]
     );
 
@@ -93,7 +94,7 @@ export class RenderTaskService {
   async queryAndUpdateTask(taskId: string): Promise<RenderTask> {
     // 从数据库读取任务
     const taskResult = await this.pool.query<RenderTask>(
-      'SELECT * FROM public.render_tasks WHERE id = $1',
+      'SELECT * FROM render_tasks WHERE id = $1',
       [taskId]
     );
 
@@ -128,7 +129,7 @@ export class RenderTaskService {
     }
 
     const updateResult = await this.pool.query<RenderTask>(
-      `UPDATE public.render_tasks
+      `UPDATE render_tasks
        SET status = $1::text, progress = $2, output_key = $3, error_message = $4,
            completed_at = CASE WHEN $1::text IN ('succeeded', 'failed', 'cancelled') THEN NOW() ELSE completed_at END,
            updated_at = NOW()
@@ -145,7 +146,7 @@ export class RenderTaskService {
    */
   private async findTaskByIdempotencyKey(idempotencyKey: string): Promise<RenderTask | null> {
     const result = await this.pool.query<RenderTask>(
-      'SELECT * FROM public.render_tasks WHERE idempotency_key = $1',
+      'SELECT * FROM render_tasks WHERE idempotency_key = $1',
       [idempotencyKey]
     );
     return result.rows[0] || null;
@@ -156,7 +157,7 @@ export class RenderTaskService {
    */
   async getUserTasks(userId: number, limit: number = 50): Promise<RenderTask[]> {
     const result = await this.pool.query<RenderTask>(
-      'SELECT * FROM public.render_tasks WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2',
+      'SELECT * FROM render_tasks WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2',
       [userId, limit]
     );
     return result.rows;

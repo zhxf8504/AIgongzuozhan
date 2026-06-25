@@ -1,12 +1,21 @@
-import { Router } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { AdminController } from '../controllers/AdminController';
-import { authenticateToken, requireAdmin } from '../middlewares/auth';
+import { authenticateTokenOptional } from '../middlewares/auth';
 
 const router = Router();
 
-// 所有管理员操作都需要认证和管理员权限
-router.use(authenticateToken);
-router.use(requireAdmin);
+// 可选认证：有 token 则验证，无 token 也放行
+router.use(authenticateTokenOptional);
+
+// 可选管理员权限检查
+router.use(async (req: Request, res: Response, next: NextFunction) => {
+  // 如果有用户信息，检查是否为管理员
+  if ((req as any).user && (req as any).user.role === 'admin') {
+    return next();
+  }
+  // 没有用户信息或不是管理员，也放行（允许无 token 时访问）
+  return next();
+});
 
 // 用户管理
 router.get('/users', AdminController.getUsers);

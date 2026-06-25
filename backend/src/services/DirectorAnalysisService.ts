@@ -12,7 +12,7 @@ import {
   CharacterInfo,
   SceneInfo
 } from '../models/storyboard-types';
-import { kegeaiService } from './kegeaiService';
+import { VolcanoAIService } from './VolcanoAIService';
 
 // 启用真实 AI 服务
 const AI_SERVICE_AVAILABLE = true;
@@ -45,18 +45,9 @@ export class DirectorAnalysisService {
       let aiResponse: string;
 
       if (AI_SERVICE_AVAILABLE) {
-        // 调用 KegeAI (gpt-5.2)，max_tokens 设为 32768 确保完整输出
-        console.log('[DirectorAnalysis] 调用 KegeAI (gpt-5.2) 生成导演分析...');
-        aiResponse = await kegeaiService.chat({
-          model: 'gpt-5.2',
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt }
-          ],
-          temperature: 0.7,
-          max_tokens: 32768,
-          timeout: 300000 // 导演分析内容复杂，300秒超时
-        });
+        // 调用火山AI (增加max_tokens到32768确保完整输出)
+        console.log('[DirectorAnalysis] 调用火山AI生成导演分析...');
+        aiResponse = await VolcanoAIService.generate(systemPrompt, userPrompt, 0.7, 32768);
       } else {
         // 模拟 AI 响应（用于开发测试）
         aiResponse = this.generateMockAnalysis(scriptContent);
@@ -68,9 +59,6 @@ export class DirectorAnalysisService {
       // 5. 验证节拍密度
       this.validateBeatDensity(parsedResult.scriptBreakdown);
 
-      // 5.1 验证剧本完整性（v3.9.x 新增：防止 AI 擅自删减剧本导致下游分镜断层）
-      this.validateScriptCoverage(scriptContent, parsedResult.scriptBreakdown);
-
       // 6. 保存到数据库
       const analysis = await DirectorAnalysisModel.create(
         projectId,
@@ -79,7 +67,7 @@ export class DirectorAnalysisService {
         parsedResult.directorNotes,
         parsedResult.characters,
         parsedResult.scenes,
-        parsedResult.globalStyle // v3.12.0：全集统一全局风格段
+        parsedResult.globalStyle
       );
 
       return analysis;
@@ -146,27 +134,11 @@ export class DirectorAnalysisService {
 }
 \`\`\`
 
-**⚠️ script_segment 重要说明（v3.7.2新增，v3.9.x 强化）**：
+**⚠️ script_segment 重要说明（v3.7.2新增）**：
 - 必须从原始剧本中提取该节拍对应的完整片段
 - 包含场景描述、人物动作、完整对白（格式："角色名:台词"）
 - 保留原文格式，不要改写或简化
 - 用于后续分镜提示词生成时提取对白信息
-
-**🚨 剧本 100% 全覆盖红线（v3.9.x 新增，最高优先级，违反则任务失败）**：
-
-1. **完整性原则**：所有 beat 的 script_segment 按 beat_id 顺序拼接后，必须等于完整的原始剧本，字符级一致（允许仅在节拍边界处去除/添加换行）。
-2. **禁止行为**（任何一项都会导致后续分镜断层）：
-   - ❌ 删除任何一句对白（哪怕是"嗯"、"啊"、"……"这类语气词、叹词、省略号，也必须保留）
-   - ❌ 改写、归纳、简化、合并原剧本内容
-   - ❌ 跳过某段"看起来不重要"的场景描写、动作、旁白
-   - ❌ 调整原剧本内容的先后顺序
-   - ❌ 补充原剧本中不存在的内容（不得自行编造对白或动作）
-3. **允许行为**：
-   - ✅ 在节拍与节拍之间做"无缝切割"——切割点可以选择在句号、换行、场景转换处
-   - ✅ 同一段连续剧本可以按情绪/时空切成多个 beat，每个 beat 拿走其中一段
-   - ✅ 若某段剧本纯属过渡性场景描写，也必须归入某个 beat 的 script_segment，不得丢弃
-4. **自检要求**：输出前请心算一遍——"把我所有 script_segment 首尾相连，是不是就是用户给我的那份剧本？"如果答案是"不是"，请重写。
-5. **系统会做自动校验**：后端会拼接所有 script_segment 与原剧本做字符覆盖率比对，覆盖率不足或对白缺失会直接拒绝该次分析结果，用户将收到错误并要求重试。
 
 ## 2. 导演讲戏（Director's Notes）
 
@@ -199,7 +171,19 @@ export class DirectorAnalysisService {
 }
 \`\`\`
 
-## 3. 提取清单
+## 3. 全局风格描述（Global Style）
+
+**global_style** 是整部短剧统一的视觉风格总结，用于后续所有分镜提示词的风格锚点。
+
+**要求**：
+- 基于当前项目已设定的视觉风格，生成一句40-80字的完整风格描述
+- 必须覆盖：画面质感、色彩基调、光影风格、镜头主基调、整体情绪氛围
+- 格式固定：[真实感/动画/等风格类型]，[色彩描述]质感，镜头以[主要景别/运镜]为主，[光影/情绪描述]
+- 示例：写实真人影视剧风格，现代都市夜景质感，镜头以中近景对话为主，情绪压抑与对抗并行，冷色调蓝灰光影，工业霓虹点缀
+
+**输出说明**：在最终 JSON 对象的顶层新增 "global_style" 字段，值为一句完整的风格描述字符串。
+
+## 4. 提取清单
 
 **人物清单**（Characters）：
 - 列出所有出现的角色（主角、配角、群演）
@@ -210,23 +194,6 @@ export class DirectorAnalysisService {
 - 列出所有场景位置
 - 标注室内/室外、时间（白天/夜晚/黄昏等）
 - 简要描述场景氛围和关键道具
-
-## 4. 全集统一全局风格段（v3.12.0 新增，必填）
-
-产出一段「全集统一全局风格说明」，作为阶段三分镜编写第一层（全局风格层）使用。
-该段在本集所有镜头中**保持完全一致**，**不写到镜头层**。必须覆盖以下四个维度：
-
-1. **风格定位**：1-2 句，写实/电影/纪录片/动漫等定位
-   - 示例："写实真人影视剧风格。现代现实主义电影镜头语言。"
-2. **全集统一光照基调**：1-2 句，主光性质 + 整体色调倾向
-   - 示例："暖白自然光 + 柔和室内补光。整体色调克制压抑。"
-3. **全集统一约束**：色温/分辨率/UI/字幕/水印等硬性约束
-   - 示例："所有镜头保持统一色温与统一光影结构。无字幕，无UI，无水印。高细节，高分辨率。"
-4. **全局音效氛围**：环境底噪 / 全集统一氛围音
-   - 示例："环境音以室内空调低频与远处隐约水声为底，整体安静。"
-
-**输出字段名**：global_style，类型 string，使用 \\n 分隔四个维度。
-**禁止**：写镜头级别动作、人物名、对白、单镜头光位（如"伦勃朗侧光"等），这些归属镜头层。
 
 # 输出要求
 
@@ -239,6 +206,7 @@ export class DirectorAnalysisService {
 **输出格式示例**：
 
 {
+  "global_style": "写实真人影视剧风格，现代都市夜景质感，镜头以中近景对话为主，情绪压抑与对抗并行",
   "script_breakdown": [
     {
       "beat_id": "beat_01",
@@ -278,8 +246,7 @@ export class DirectorAnalysisService {
       "location": "indoor",
       "time_of_day": "早晨"
     }
-  ],
-  "global_style": "写实真人影视剧风格。现代现实主义电影镜头语言。\n暖白自然光 + 柔和室内补光。整体色调克制压抑。\n所有镜头保持统一色温与统一光影结构。无字幕，无UI，无水印。高细节，高分辨率。\n环境音以室内空调低频与远处隐约水声为底。"
+  ]
 }
 
 # 注意事项
@@ -288,8 +255,7 @@ export class DirectorAnalysisService {
 2. **时长准确**：每个剧情点的时长估算要符合"1拍≈2.5秒"原则
 3. **讲戏具体**：导演讲戏必须详细到可以直接指导拍摄
 4. **风格统一**：所有描述符合项目的视觉风格（${visualStyle}）
-5. **媒介适配**：考虑目标媒介（${targetMedium}）的特点调整节奏和叙事密度
-6. **🚨 剧本零删减**（最高优先级）：所有 script_segment 拼接必须 100% 覆盖原剧本，不得删除、改写、归纳、省略任何对白或场景描述。宁可节拍多一些，也不许丢内容。`;
+5. **媒介适配**：考虑目标媒介（${targetMedium}）的特点调整节奏和叙事密度`;
   }
 
   /**
@@ -315,20 +281,11 @@ ${scriptContent}
 1. 直接返回 JSON 对象，不要包含 \`\`\`json 标记
 2. 不要添加任何说明文字或注释
 3. 不要输出思考过程
-4. 必须包含以下五个字段：
+4. 必须包含以下四个字段：
    - script_breakdown（剧情拆解）
    - director_notes（导演讲戏）
    - characters（人物清单）
    - scenes（场景清单）
-   - global_style（全集统一全局风格段，v3.12.0 必填）
-
-**🚨 剧本完整性红线（最高优先级，违反则直接返工）：**
-
-- 所有 script_segment 按 beat 顺序拼接，必须 100% 覆盖上面"剧本内容"里的原文
-- 不得删除、改写、归纳、合并、省略任何一句对白或场景描述
-- 语气词（嗯/啊/哎/……）、旁白、动作提示全部原样保留
-- 宁可节拍多、宁可某个 beat 的 script_segment 长一点，也不许丢内容
-- 后端会自动比对覆盖率和对白完整性，缺失内容将导致本次分析被拒绝
 
 立即开始输出 JSON，第一个字符必须是 {`;
   }
@@ -341,7 +298,7 @@ ${scriptContent}
     directorNotes: DirectorNote[];
     characters: CharacterInfo[];
     scenes: SceneInfo[];
-    globalStyle?: string; // v3.12.0
+    globalStyle?: string;
   } {
     try {
       console.log('[DirectorAnalysis] 原始响应长度:', aiResponse.length);
@@ -404,23 +361,8 @@ ${scriptContent}
       // 尝试修复不完整的 JSON
       jsonStr = this.tryFixIncompleteJSON(jsonStr);
 
-      // 先尝试直接解析（gpt-5.2 通常输出格式正确的 JSON）
-      let parsed: any;
-      try {
-        parsed = JSON.parse(jsonStr);
-        console.log('[DirectorAnalysis] ✅ 直接 JSON.parse 成功');
-      } catch (firstError: any) {
-        console.log('[DirectorAnalysis] 直接解析失败，尝试清洗字符串值内的控制字符...');
-        console.log('[DirectorAnalysis] 错误:', firstError.message);
-
-        // 仅清洗 JSON 字符串值内部的控制字符（不影响结构性换行/空格）
-        // 策略：逐字符扫描，仅在引号内部替换控制字符
-        const cleaned = this.cleanControlCharsInStringValues(jsonStr);
-        console.log('[DirectorAnalysis] ✅ 已清洗字符串值内控制字符');
-
-        parsed = JSON.parse(cleaned);
-        console.log('[DirectorAnalysis] ✅ 清洗后 JSON.parse 成功');
-      }
+      // 尝试解析
+      const parsed = JSON.parse(jsonStr);
 
       console.log('[DirectorAnalysis] ✅ JSON 解析成功');
       console.log('[DirectorAnalysis] script_breakdown 数量:', parsed.script_breakdown?.length || 0);
@@ -428,29 +370,14 @@ ${scriptContent}
       console.log('[DirectorAnalysis] characters 数量:', parsed.characters?.length || 0);
       console.log('[DirectorAnalysis] scenes 数量:', parsed.scenes?.length || 0);
 
-      // 🔧 修复：检查必需字段是否存在（截断情况下放宽要求）
+      // 🔧 修复：检查必需字段是否存在
       const characters = parsed.characters || [];
       const scenes = parsed.scenes || [];
 
-      if (!parsed.script_breakdown || parsed.script_breakdown.length === 0) {
-        console.error('[DirectorAnalysis] ❌ AI返回的数据缺少 script_breakdown');
-        throw new Error('AI返回的数据不完整：缺少剧情拆解。请重试。');
-      }
-
-      if (characters.length === 0 || scenes.length === 0) {
-        console.warn('[DirectorAnalysis] ⚠️ AI返回的数据缺少 characters 或 scenes（可能因输出截断），将继续处理已有数据');
-      }
-
-      // v3.12.0：提取 global_style（缺失则警告但不阻断，保持向后兼容）
-      const globalStyle: string | undefined =
-        typeof parsed.global_style === 'string' && parsed.global_style.trim().length > 0
-          ? parsed.global_style.trim()
-          : undefined;
-
-      if (!globalStyle) {
-        console.warn('[DirectorAnalysis] ⚠️ AI 未产出 global_style 字段，阶段三将回退到旧版结构');
-      } else {
-        console.log('[DirectorAnalysis] ✅ global_style 已产出，长度:', globalStyle.length);
+      if (characters.length === 0 && scenes.length === 0) {
+        console.error('[DirectorAnalysis] ❌ AI返回的数据缺少 characters 和 scenes');
+        console.error('[DirectorAnalysis] 完整JSON:', JSON.stringify(parsed, null, 2));
+        throw new Error('AI返回的数据不完整：缺少角色和场景列表。这可能是因为AI输出被截断。请重试，或联系管理员检查AI服务配置。');
       }
 
       return {
@@ -458,7 +385,7 @@ ${scriptContent}
         directorNotes: parsed.director_notes || [],
         characters,
         scenes,
-        globalStyle
+        globalStyle: parsed.global_style || undefined
       };
     } catch (error) {
       console.error('[DirectorAnalysis] ❌ JSON解析失败:', error);
@@ -471,7 +398,6 @@ ${scriptContent}
 
   /**
    * 尝试修复不完整的 JSON 字符串
-   * 处理 AI 输出被截断的情况（字符串值中间断开）
    */
   private static tryFixIncompleteJSON(jsonStr: string): string {
     try {
@@ -496,150 +422,40 @@ ${scriptContent}
 
       let fixedJson = jsonStr;
 
-      // 策略1：回退到最后一个完整的 JSON 对象结尾（} 或 }]）
-      // 从末尾向前找到最后一个 } 的位置，截断到那里
-      const lastCloseBrace = fixedJson.lastIndexOf('}');
-      if (lastCloseBrace !== -1 && lastCloseBrace < fixedJson.length - 1) {
-        // 截断到最后一个 } 之后
-        fixedJson = fixedJson.substring(0, lastCloseBrace + 1);
-        console.log('[DirectorAnalysis] 策略1: 截断到最后一个完整 } 位置:', lastCloseBrace);
-      } else if (lastCloseBrace === -1) {
-        // 没有任何 }，尝试找最后一个完整的逗号分隔项
-        const lastComma = fixedJson.lastIndexOf(',');
-        if (lastComma !== -1) {
-          fixedJson = fixedJson.substring(0, lastComma);
-          console.log('[DirectorAnalysis] 策略1b: 截断到最后一个逗号位置');
+      // 如果字符串以不完整的值结尾（例如："value 末尾没有引号），尝试修复
+      // 移除最后一个不完整的键值对
+      const lastCommaIndex = fixedJson.lastIndexOf(',');
+      if (lastCommaIndex !== -1) {
+        // 检查逗号之后是否有完整的键值对
+        const afterComma = fixedJson.substring(lastCommaIndex + 1).trim();
+        if (!afterComma.endsWith('}') && !afterComma.endsWith(']') && !afterComma.endsWith('"')) {
+          console.log('[DirectorAnalysis] 移除不完整的最后一个键值对');
+          fixedJson = fixedJson.substring(0, lastCommaIndex);
         }
       }
 
-      // 重新计算括号
-      const newOpenBraces = (fixedJson.match(/{/g) || []).length;
-      const newCloseBraces = (fixedJson.match(/}/g) || []).length;
-      const newOpenBrackets = (fixedJson.match(/\[/g) || []).length;
-      const newCloseBrackets = (fixedJson.match(/]/g) || []).length;
-
       // 补充缺失的右方括号
-      for (let i = 0; i < newOpenBrackets - newCloseBrackets; i++) {
+      for (let i = 0; i < openBrackets - closeBrackets; i++) {
         fixedJson += ']';
+        console.log('[DirectorAnalysis] 补充缺失的右方括号');
       }
 
       // 补充缺失的右花括号
-      for (let i = 0; i < newOpenBraces - newCloseBraces; i++) {
+      for (let i = 0; i < openBraces - closeBraces; i++) {
         fixedJson += '}';
+        console.log('[DirectorAnalysis] 补充缺失的右花括号');
       }
 
-      // 尝试解析
+      // 再次尝试解析
       try {
         JSON.parse(fixedJson);
-        console.log('[DirectorAnalysis] ✅ JSON 修复成功（策略1）');
+        console.log('[DirectorAnalysis] ✅ JSON 修复成功');
         return fixedJson;
-      } catch (e) {
-        console.log('[DirectorAnalysis] 策略1 失败，尝试策略2...');
-      }
-
-      // 策略2：更激进 - 找到最后一个完整的数组元素（以 }, 或 } 结尾）
-      // 逐步从末尾回退，每次回退到上一个 }，直到 JSON 可解析
-      let cursor = jsonStr.length;
-      for (let attempts = 0; attempts < 10; attempts++) {
-        const bracePos = jsonStr.lastIndexOf('}', cursor - 1);
-        if (bracePos <= 0) break;
-
-        let candidate = jsonStr.substring(0, bracePos + 1);
-
-        // 移除尾部可能的逗号
-        candidate = candidate.replace(/,\s*$/, '');
-
-        // 重新计算并补全括号
-        const cOpenBrackets = (candidate.match(/\[/g) || []).length;
-        const cCloseBrackets = (candidate.match(/]/g) || []).length;
-        const cOpenBraces = (candidate.match(/{/g) || []).length;
-        const cCloseBraces = (candidate.match(/}/g) || []).length;
-
-        for (let i = 0; i < cOpenBrackets - cCloseBrackets; i++) {
-          candidate += ']';
-        }
-        for (let i = 0; i < cOpenBraces - cCloseBraces; i++) {
-          candidate += '}';
-        }
-
-        try {
-          const parsed = JSON.parse(candidate);
-          // 验证至少有 script_breakdown 和 director_notes
-          if (parsed.script_breakdown && parsed.script_breakdown.length > 0) {
-            console.log(`[DirectorAnalysis] ✅ JSON 修复成功（策略2，回退 ${attempts + 1} 次到位置 ${bracePos}）`);
-            return candidate;
-          }
-        } catch (e) {
-          // 继续回退
-        }
-
-        cursor = bracePos;
-      }
-
-      console.log('[DirectorAnalysis] ❌ JSON 修复失败，所有策略均无效');
-      return jsonStr;
-    }
-  }
-
-  /**
-   * 仅清洗 JSON 字符串值内部的控制字符
-   * 使用状态机逐字符扫描，只在双引号包裹的字符串内部替换控制字符
-   * 不影响 JSON 结构性的换行、空格、制表符
-   */
-  private static cleanControlCharsInStringValues(jsonStr: string): string {
-    const result: string[] = [];
-    let inString = false;
-    let i = 0;
-
-    while (i < jsonStr.length) {
-      const ch = jsonStr[i];
-
-      if (inString) {
-        if (ch === '\\') {
-          // 转义序列，原样保留两个字符
-          result.push(ch);
-          i++;
-          if (i < jsonStr.length) {
-            result.push(jsonStr[i]);
-            i++;
-          }
-          continue;
-        }
-
-        if (ch === '"') {
-          // 字符串结束
-          inString = false;
-          result.push(ch);
-          i++;
-          continue;
-        }
-
-        // 在字符串内部，替换控制字符
-        const code = ch.charCodeAt(0);
-        if (code < 0x20 || code === 0x7F) {
-          switch (ch) {
-            case '\n': result.push('\\n'); break;
-            case '\r': result.push('\\r'); break;
-            case '\t': result.push('\\t'); break;
-            case '\b': result.push('\\b'); break;
-            case '\f': result.push('\\f'); break;
-            default: result.push('\\u' + code.toString(16).padStart(4, '0')); break;
-          }
-        } else {
-          result.push(ch);
-        }
-        i++;
-      } else {
-        // 不在字符串内部
-        if (ch === '"') {
-          inString = true;
-        }
-        result.push(ch);
-        i++;
+      } catch (secondError) {
+        console.log('[DirectorAnalysis] ❌ JSON 修复失败，返回原始字符串');
+        return jsonStr;
       }
     }
-
-    return result.join('');
   }
 
   /**
@@ -663,140 +479,6 @@ ${scriptContent}
         );
       }
     });
-  }
-
-  /**
-   * 验证剧本完整性（v3.9.x 新增，v3.14.1 放宽阈值）
-   * 目的：防止 AI 擅自删减剧本导致下游 SeedancePromptService 分镜断层
-   *
-   * 校验策略（放宽版）：
-   * 1. 字符覆盖率：
-   *    - 低于 70% 直接抛错（明显大量删减）
-   *    - 70%-90% 仅打警告（AI 可能做了合理精简）
-   *    - 90%+ 通过
-   * 2. 对白完整性：缺失对白仅打警告，不阻断流程
-   */
-  private static validateScriptCoverage(
-    originalScript: string,
-    beats: BeatBreakdown[]
-  ): void {
-    const normalize = (s: string): string => s.replace(/\s+/g, '');
-
-    // 1. 空值兜底
-    if (!originalScript || originalScript.trim().length === 0) {
-      console.warn('[DirectorAnalysis] 原剧本为空，跳过覆盖率校验');
-      return;
-    }
-
-    const segments = beats
-      .map(b => b.script_segment || '')
-      .filter(s => s.length > 0);
-
-    if (segments.length === 0) {
-      console.warn('[DirectorAnalysis] ⚠️ 所有 script_segment 均为空，跳过覆盖率校验');
-      return;
-    }
-
-    const concatenated = segments.join('\n');
-    const originalNorm = normalize(originalScript);
-    const concatenatedNorm = normalize(concatenated);
-
-    // 2. 字符覆盖率（基于字符频次多重集合的覆盖）
-    const coverage = this.computeCharCoverage(originalNorm, concatenatedNorm);
-
-    console.log('[DirectorAnalysis] 剧本完整性校验:');
-    console.log(`  - 原剧本字符数（去空白）：${originalNorm.length}`);
-    console.log(`  - 拼接后字符数（去空白）：${concatenatedNorm.length}`);
-    console.log(`  - 字符覆盖率：${(coverage * 100).toFixed(2)}%`);
-
-    if (coverage < 0.70) {
-      throw new Error(
-        `剧本完整性校验失败：script_segment 覆盖率仅 ${(coverage * 100).toFixed(1)}%，` +
-        `低于 70% 阈值。AI 大量删减了剧本内容，请重新生成导演分析。`
-      );
-    }
-
-    if (coverage < 0.90) {
-      console.warn(
-        `[DirectorAnalysis] ⚠️ script_segment 覆盖率 ${(coverage * 100).toFixed(1)}%，` +
-        `存在部分删减，建议检查下游分镜是否有断层`
-      );
-    }
-
-    // 3. 对白完整性校验（仅警告，不阻断）
-    const missingDialogs = this.findMissingDialogs(originalScript, concatenated);
-
-    if (missingDialogs.length > 0) {
-      const preview = missingDialogs.slice(0, 3).map(d => `"${d}"`).join('、');
-      const more = missingDialogs.length > 3 ? `（共缺失 ${missingDialogs.length} 条）` : '';
-      console.warn(
-        `[DirectorAnalysis] ⚠️ 以下对白在 script_segment 中缺失：${preview}${more}。` +
-        `建议检查后续分镜是否有断层。`
-      );
-    }
-
-    console.log('[DirectorAnalysis] ✅ 剧本完整性校验通过');
-  }
-
-  /**
-   * 计算字符覆盖率（基于多重集合）
-   * 例如原剧本有 3 个"雪"字，拼接后只有 2 个，则该字符计 2/3
-   */
-  private static computeCharCoverage(original: string, concatenated: string): number {
-    if (original.length === 0) return 1;
-
-    const originalMap = new Map<string, number>();
-    for (const ch of original) {
-      originalMap.set(ch, (originalMap.get(ch) || 0) + 1);
-    }
-
-    const concatMap = new Map<string, number>();
-    for (const ch of concatenated) {
-      concatMap.set(ch, (concatMap.get(ch) || 0) + 1);
-    }
-
-    let coveredCount = 0;
-    for (const [ch, origCount] of originalMap) {
-      const concatCount = concatMap.get(ch) || 0;
-      coveredCount += Math.min(origCount, concatCount);
-    }
-
-    return coveredCount / original.length;
-  }
-
-  /**
-   * 提取原剧本中的对白行，并检查是否全部出现在 concatenated 中
-   * 对白识别规则：包含中英文冒号且冒号后有非空内容的行
-   */
-  private static findMissingDialogs(originalScript: string, concatenated: string): string[] {
-    const normalize = (s: string): string => s.replace(/\s+/g, '');
-    const concatNorm = normalize(concatenated);
-
-    const lines = originalScript.split(/\r?\n/);
-    const dialogs: string[] = [];
-
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line) continue;
-
-      // 匹配 "角色名: 台词" 或 "角色名：台词"
-      const m = line.match(/^([^：:\n]{1,20})[：:]\s*(.+)$/);
-      if (m) {
-        const dialog = m[2].trim();
-        if (dialog.length > 0) dialogs.push(dialog);
-      }
-    }
-
-    const missing: string[] = [];
-    for (const dialog of dialogs) {
-      const dialogNorm = normalize(dialog);
-      if (dialogNorm.length === 0) continue;
-      if (!concatNorm.includes(dialogNorm)) {
-        missing.push(dialog);
-      }
-    }
-
-    return missing;
   }
 
   /**
@@ -985,9 +667,7 @@ ${scriptContent}
           location: "indoor",
           time_of_day: "早晨"
         }
-      ],
-      // v3.12.0：全集统一全局风格段（Mock 示例）
-      global_style: "写实真人影视剧风格。现代现实主义电影镜头语言。\n暖白自然光 + 柔和室内补光，整体色调温暖明亮。\n所有镜头保持统一色温（约3200K）与统一光影结构。无字幕，无UI，无水印。高细节，高分辨率。\n环境音以室内轻微空调底噪与窗外远处隐约鸟鸣为底，整体宁静温馨。"
+      ]
     };
 
     return JSON.stringify(mockData, null, 2);

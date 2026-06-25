@@ -16,7 +16,6 @@ export interface ImageGenerationParams {
   imageSize?: string;
   referenceImages?: string[]; // Base64 or URLs
   numberOfImages?: number;
-  scenario?: 'blend'; // 仅 BLEND 节点设置，触发 gpt-image-2-all 新规范分支
 }
 
 export interface VideoGenerationParams {
@@ -50,14 +49,16 @@ export const MINIMAX_CONFIG: APIConfig = {
   timeout: 300000 // 5分钟（视频生成较慢）
 };
 
+// Pollo配置
+export const POLLO_CONFIG: APIConfig = {
+  baseURL: 'https://pollo.ai/api/platform',
+  apiKey: '',
+  timeout: 300000
+};
+
 // 模型映射
 export const MODEL_MAPPING = {
   // KegeAI 图片模型
-  'gpt-image-2': {
-    engine: 'kegeai',
-    actualModel: 'gpt-image-2',
-    type: 'image'
-  },
   'gemini-3-pro-image-preview': {
     engine: 'kegeai',
     actualModel: 'gemini-3-pro-image-preview',
@@ -70,9 +71,9 @@ export const MODEL_MAPPING = {
   },
 
   // Volcano 图片模型
-  'doubao-seedream-5-0-260128': {
+  'doubao-seedream-4-5-251128': {
     engine: 'volcano',
-    actualModel: 'doubao-seedream-5-0-260128',
+    actualModel: 'doubao-seedream-4-5-251128',
     type: 'image'
   },
 
@@ -99,9 +100,9 @@ export const MODEL_MAPPING = {
     actualModel: 'veo3.1-pro',
     type: 'video'
   },
-  'grok-video-3-10s': {
+  'grok-video-3': {
     engine: 'kegeai',
-    actualModel: 'grok-video-3-10s',
+    actualModel: 'grok-video-3',
     type: 'video'
   },
 
@@ -128,10 +129,22 @@ export const MODEL_MAPPING = {
     actualModel: 'MiniMax-Hailuo-2.3', // 首帧、文生视频模式
     type: 'video'
   },
+
+  // Pollo 视频模型
+  'pollo-sora-2': {
+    engine: 'pollo',
+    actualModel: 'sora-v2',
+    type: 'video'
+  },
+  'pollo-veo-3.1': {
+    engine: 'pollo',
+    actualModel: 'veo-3.1',
+    type: 'video'
+  }
 } as const;
 
 export type ModelName = keyof typeof MODEL_MAPPING;
-export type EngineName = 'kegeai' | 'volcano' | 'minimax';
+export type EngineName = 'kegeai' | 'volcano' | 'minimax' | 'pollo';
 
 /**
  * 从后端获取令牌池配置
@@ -213,7 +226,8 @@ export function resolveProviderRuntimeConfig(engine: EngineName): APIConfig {
   const defaultConfigs: Record<EngineName, APIConfig> = {
     kegeai: KEGE_AI_CONFIG,
     volcano: VOLCANO_CONFIG,
-    minimax: MINIMAX_CONFIG
+    minimax: MINIMAX_CONFIG,
+    pollo: POLLO_CONFIG
   };
 
   console.log(`[${engine}] 使用默认配置`);

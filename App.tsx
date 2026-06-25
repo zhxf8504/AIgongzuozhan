@@ -9,7 +9,6 @@ const AdminPanel = React.lazy(() => import('./components/AdminPanel'));
 const ProfileCenter = React.lazy(() => import('./components/ProfileCenter'));
 import StoryboardChatWindowV2 from './components/StoryboardChatWindowV2';
 import { TaskManagementDrawer } from './components/TaskManagementDrawer';
-import ErrorBoundary from './components/ErrorBoundary';
 import {
   Plus,
   Layout,
@@ -19,14 +18,11 @@ import {
   ChevronRight,
   PlaySquare,
   X,
-  List,
-  Bell
+  List
 } from 'lucide-react';
 import { getCurrentUser, logout as authLogout } from './services/authService';
 import { getBalance } from './services/pointsService';
 import { getToken, getStoredUser } from './services/backendApi';
-import { getUnreadCount } from './services/messageService';
-import MessagesPage from './components/MessagesPage';
 
 const App: React.FC = () => {
   const [user, setUser] = useState<User | null>(null);
@@ -36,29 +32,6 @@ const App: React.FC = () => {
   const [showRechargeModal, setShowRechargeModal] = useState(false);
   const [showProfileCenter, setShowProfileCenter] = useState(false);
   const [showTaskManagement, setShowTaskManagement] = useState(false);
-  const [showMessages, setShowMessages] = useState(false);
-  const [unreadMessageCount, setUnreadMessageCount] = useState(0);
-
-  // 全局错误捕获
-  useEffect(() => {
-    const handleError = (event: ErrorEvent) => {
-      console.error('[全局错误] 捕获到未处理的错误:', event.error);
-      console.error('[全局错误] 错误消息:', event.message);
-      console.error('[全局错误] 错误位置:', event.filename, event.lineno, event.colno);
-    };
-
-    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
-      console.error('[全局Promise错误] 捕获到未处理的Promise拒绝:', event.reason);
-    };
-
-    window.addEventListener('error', handleError);
-    window.addEventListener('unhandledrejection', handleUnhandledRejection);
-
-    return () => {
-      window.removeEventListener('error', handleError);
-      window.removeEventListener('unhandledrejection', handleUnhandledRejection);
-    };
-  }, []);
 
   // 初始化认证检查
   useEffect(() => {
@@ -78,7 +51,6 @@ const App: React.FC = () => {
             phone: userInfo.phone,
             points: userInfo.points,
             role: userInfo.role,
-            premiumFeatures: userInfo.premiumFeatures || {},
           };
 
           setUser(u);
@@ -145,25 +117,6 @@ const App: React.FC = () => {
     return () => clearInterval(interval);
   }, [user]);
 
-  // 定期获取未读消息数
-  useEffect(() => {
-    if (!user) return;
-
-    const fetchUnreadCount = async () => {
-      try {
-        const count = await getUnreadCount();
-        setUnreadMessageCount(count);
-      } catch (error) {
-        // 静默失败
-      }
-    };
-
-    fetchUnreadCount();
-    const interval = setInterval(fetchUnreadCount, 60000); // 每分钟刷新
-
-    return () => clearInterval(interval);
-  }, [user]);
-
   const handleLogin = (u: User) => {
     setUser(u);
     setPoints(u.points);
@@ -226,7 +179,7 @@ const App: React.FC = () => {
           </div>
           <div>
             <h1 className="text-lg font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-400 to-cyan-300">
-              微影物语AI短剧工作站
+              炫彩智星AI短剧工作站
             </h1>
             <p className="text-[10px] text-gray-500 uppercase tracking-widest font-semibold">Pro Content Workflow</p>
           </div>
@@ -255,19 +208,6 @@ const App: React.FC = () => {
             </button>
           </div>
 
-          {/* 消息按钮 */}
-          <button
-            onClick={() => setShowMessages(true)}
-            className="relative p-2 hover:bg-gray-800 rounded-lg text-gray-400 hover:text-white transition-all"
-            title="消息中心"
-          >
-            <Bell size={18} />
-            {unreadMessageCount > 0 && (
-              <span className="absolute -top-1 -right-1 w-4 h-4 bg-red-500 rounded-full text-[10px] text-white font-bold flex items-center justify-center">
-                {unreadMessageCount > 9 ? '9+' : unreadMessageCount}
-              </span>
-            )}
-          </button>
 
           <div className="flex items-center gap-2">
             {user.role === 'admin' && (
@@ -302,13 +242,9 @@ const App: React.FC = () => {
       {/* Main Content Area */}
       <main className="flex-1 relative overflow-hidden">
         {view === 'workspace' ? (
-          <ErrorBoundary componentName="Workspace">
-            <Workspace initialPoints={points} onUpdatePoints={setPoints} user={user} />
-          </ErrorBoundary>
+          <Workspace initialPoints={points} onUpdatePoints={setPoints} />
         ) : (
-          <ErrorBoundary componentName="AdminPanel">
-            <AdminPanel />
-          </ErrorBoundary>
+          <AdminPanel />
         )}
       </main>
 
@@ -337,23 +273,9 @@ const App: React.FC = () => {
 
       {/* Seedance 2.0 分镜系统 (v4.0.0) */}
       {view === 'workspace' && (
-        <ErrorBoundary componentName="StoryboardChatWindowV2">
-          <StoryboardChatWindowV2 onConsumePoints={handleConsumePoints} />
-        </ErrorBoundary>
+        <StoryboardChatWindowV2 onConsumePoints={handleConsumePoints} />
       )}
 
-      {/* 任务管理抽屉面板 (v3.4.1) */}
-      <TaskManagementDrawer
-        isOpen={showTaskManagement}
-        onClose={() => setShowTaskManagement(false)}
-      />
-
-      {/* 消息中心 */}
-      {showMessages && (
-        <MessagesPage
-          onClose={() => setShowMessages(false)}
-        />
-      )}
       </div>
     </Suspense>
   );

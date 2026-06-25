@@ -7,7 +7,6 @@ import { Request, Response } from 'express';
 import { AuthRequest } from '../middlewares/auth';
 import { RechargeModel } from '../models/RechargeModel';
 import { PointsModel } from '../models/PointsModel';
-import { notifyCommission } from '../services/commissionNotify';
 
 // 迅虎支付配置（支付宝/微信各自独立账号）
 const XUNHU_APPID_ALIPAY  = process.env.XUNHU_APPID_ALIPAY  || '201906178516';
@@ -191,8 +190,6 @@ export class RechargeController {
                 orderId
               );
               console.log(`[Xunhu Query] Order ${orderId} paid, +${order.points} points`);
-              // 通知分销后台触发分成（异步不阻塞）
-              notifyCommission(order.userId, order.id, order.amount).catch(() => {});
             } else {
               console.log(`[Xunhu Query] Order ${orderId} already processed, skipping`);
             }
@@ -276,8 +273,6 @@ export class RechargeController {
           trade_order_id
         );
         console.log(`[Xunhu Callback] Order ${trade_order_id} paid, +${order.points} points`);
-        // 通知分销后台触发分成（异步不阻塞）
-        notifyCommission(order.userId, order.id, order.amount).catch(() => {});
       } else {
         await RechargeModel.updateOrderStatus(trade_order_id, 'failed');
         console.log(`[Xunhu Callback] Order ${trade_order_id} failed, status: ${status}`);

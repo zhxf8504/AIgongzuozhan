@@ -20,7 +20,6 @@ export interface RechargeOrderResponse {
   status: string;
   createdAt: string;
   qrCodeUrl: string;
-  payUrl?: string;
 }
 
 export interface RechargeQueryResponse {
@@ -110,7 +109,7 @@ export async function getRechargeHistory(limit: number = 20, offset: number = 0)
     throw new Error('Not authenticated');
   }
 
-  const response = await fetch(`${API_BASE_URL}/api/points/records?limit=${limit}&offset=${offset}`, {
+  const response = await fetch(`${API_BASE_URL}/api/recharge/history?limit=${limit}&offset=${offset}`, {
     method: 'GET',
     headers: {
       'Authorization': `Bearer ${token}`,
@@ -122,23 +121,7 @@ export async function getRechargeHistory(limit: number = 20, offset: number = 0)
     throw new Error(error.error || 'Failed to get recharge history');
   }
 
-  const data = await response.json();
-
-  // 过滤出充值类型的记录并转换格式
-  const records: RechargeHistoryRecord[] = data.records
-    .filter((r: any) => r.type === 'recharge')
-    .map((r: any) => ({
-      orderId: r.relatedId || `RECHARGE-${r.id}`,
-      time: new Date(r.createdAt).toLocaleString('zh-CN'),
-      amount: r.amount / 100, // 假设点数和金额比例为100:1
-      points: r.amount,
-      status: '已支付' as const,
-    }));
-
-  return {
-    records,
-    pagination: data.pagination,
-  };
+  return await response.json();
 }
 
 /**
@@ -191,20 +174,7 @@ export async function pollOrderStatus(
 
         // 继续轮询
         setTimeout(poll, interval);
-      } catch (error: any) {
-        // 429 频率限制：静默跳过，等待2倍间隔后继续轮询
-        if (
-          error.message?.includes('频率过高') ||
-          error.message?.includes('Too Many') ||
-          error.message?.includes('429')
-        ) {
-          if (attempts < maxAttempts) {
-            setTimeout(poll, interval * 2);
-            return;
-          }
-          resolve('timeout');
-          return;
-        }
+      } catch (error) {
         reject(error);
       }
     };

@@ -24,7 +24,7 @@ export class DirectorAnalysisModel {
     directorNotes: DirectorNote[],
     characters: CharacterInfo[],
     scenes: SceneInfo[],
-    globalStyle?: string // v3.12.0 新增：全集统一全局风格段
+    globalStyle?: string
   ): Promise<DirectorAnalysis> {
     const query = `
       INSERT INTO director_analyses (
@@ -55,7 +55,7 @@ export class DirectorAnalysisModel {
       JSON.stringify(directorNotes),
       JSON.stringify(characters),
       JSON.stringify(scenes),
-      globalStyle ?? null
+      globalStyle || null
     ];
 
     const result = await pool.query(query, values);
@@ -115,7 +115,6 @@ export class DirectorAnalysisModel {
       directorNotes?: DirectorNote[];
       characters?: CharacterInfo[];
       scenes?: SceneInfo[];
-      globalStyle?: string | null; // v3.12.0 新增
     }
   ): Promise<DirectorAnalysis | null> {
     const setClauses: string[] = [];
@@ -143,13 +142,6 @@ export class DirectorAnalysisModel {
     if (updates.scenes) {
       setClauses.push(`scenes_json = $${paramIndex}`);
       values.push(JSON.stringify(updates.scenes));
-      paramIndex++;
-    }
-
-    // v3.12.0：允许显式置 null（清空全局风格段）
-    if (updates.globalStyle !== undefined) {
-      setClauses.push(`global_style = $${paramIndex}`);
-      values.push(updates.globalStyle);
       paramIndex++;
     }
 
@@ -214,8 +206,8 @@ export class DirectorAnalysisModel {
       business_review_feedback: row.business_review_feedback,
       compliance_review_status: row.compliance_review_status,
       compliance_review_feedback: row.compliance_review_feedback,
+      global_style: row.global_style,
       output_file_url: row.output_file_url,
-      global_style: row.global_style ?? undefined, // v3.12.0
       created_at: row.created_at,
       updated_at: row.updated_at
     };

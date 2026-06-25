@@ -26,7 +26,7 @@ export interface PerformanceMetric {
   // 结果
   status: 'success' | 'failed' | 'timeout' | 'cancelled';
   errorMessage?: string;              // 错误信息
-  errorType?: 'network' | 'api' | 'timeout' | 'validation' | 'content_policy' | 'unknown';
+  errorType?: 'network' | 'api' | 'timeout' | 'validation' | 'unknown';
 
   // 额外信息
   promptLength?: number;              // 提示词长度

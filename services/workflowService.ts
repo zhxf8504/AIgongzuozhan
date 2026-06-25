@@ -10,19 +10,20 @@ export interface WorkflowNode {
   id: string;
   type: string;
   position: { x: number; y: number };
-  size?: { width: number; height: number };
+  size: { width: number; height: number };
   content: any;
   inputIds: string[];
   outputIds: string[];
   status: string;
-  locked?: boolean;
+  locked: boolean;
 }
 
 export interface WorkflowConnection {
   id: string;
-  sourceId: string;
-  targetId: string;
-  imageIndex?: number;
+  sourceNodeId: string;
+  targetNodeId: string;
+  sourcePosition: string;
+  targetPosition: string;
 }
 
 export interface Workflow {

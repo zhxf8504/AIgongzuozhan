@@ -17,7 +17,7 @@ export interface StoryboardProject {
   total_episodes: number;
   completed_episodes: number;
   current_episode?: string;
-  current_stage?: 'director_analysis' | 'art_design' | 'storyboard_writing' | 'storyboard_grid' | 'completed';
+  current_stage?: 'director_analysis' | 'art_design' | 'storyboard_writing' | 'completed';
   script_files_json?: ScriptFile[];
   created_at: Date;
   updated_at: Date;
@@ -55,13 +55,8 @@ export interface DirectorAnalysis {
   business_review_feedback?: string;
   compliance_review_status: ReviewStatus;
   compliance_review_feedback?: string;
-  output_file_url?: string;
-  /**
-   * v3.12.0 新增：全集统一全局风格段
-   * 包含：风格定位 + 全集统一光照基调 + 全集统一约束 + 全局音效氛围
-   * 供阶段三分镜编写第一层（全局风格层）直接复制使用
-   */
   global_style?: string;
+  output_file_url?: string;
   created_at: Date;
   updated_at: Date;
 }
@@ -159,7 +154,7 @@ export interface StoryboardGrid {
   id: number;
   project_id: number;
   episode: string;
-  grid_count: number;                   // 旧版：N×N宫格总数（9/16/32）；新版：该节拍 segments 数量（1-3）
+  grid_count: number;
   grid_prompt_text: string;
   total_beats: number;
   beats_mapping: BeatGridItem[];
@@ -167,12 +162,11 @@ export interface StoryboardGrid {
   business_review_feedback?: string;
   compliance_review_status: ReviewStatus;
   compliance_review_feedback?: string;
-  // v3.11.0 新增字段
-  beat_id?: string | null;              // 旧版为 NULL；新版与 SeedancePrompt.beatIndex 关联
-  beat_index?: number | null;           // 节拍序号
-  segments_count?: number | null;       // 该节拍 segments 数（=grid_count）
-  is_per_beat: boolean;                 // 默认 false；新版数据为 true
-  source_segments_json?: SeedancePromptSegmentSnapshot[];  // 分镜编写片段快照
+  beat_id?: string | null;
+  beat_index?: number | null;
+  segments_count?: number | null;
+  is_per_beat: boolean;
+  source_segments_json?: SeedancePromptSegmentSnapshot[];
   created_at: Date;
   updated_at: Date;
 }
@@ -183,10 +177,6 @@ export interface BeatGridItem {
   description: string;
 }
 
-/**
- * v3.11.0 新增：分镜编写阶段产出的片段快照
- * 用于故事分镜按节拍生成时追溯输入来源
- */
 export interface SeedancePromptSegmentSnapshot {
   segmentIndex: number;
   prompt: string;
@@ -210,6 +200,7 @@ export interface SeedancePromptRecord {
   business_review_feedback?: string;
   compliance_review_status: ReviewStatus;
   compliance_review_feedback?: string;
+  global_style?: string;
   output_file_url?: string;
   created_at: Date;
   updated_at: Date;
@@ -257,7 +248,7 @@ export interface ReviewLog {
   id: number;
   project_id: number;
   episode?: string;
-  target_type: 'director_analysis' | 'character_prompt' | 'scene_prompt' | 'storyboard_grid' | 'seedance_prompt';
+  target_type: 'director_analysis' | 'character_prompt' | 'scene_prompt' | 'seedance_prompt';
   target_id: number;
   review_type: 'business' | 'compliance';
   review_result: 'pass' | 'fail';
@@ -321,11 +312,6 @@ export interface GenerateSeedancePromptsResponse {
   message: string;
 }
 
-export interface GenerateStoryboardGridResponse {
-  grid: StoryboardGrid;
-  message: string;
-}
-
 // ===========================================
 // 8. 前端 UI 状态类型
 // ===========================================
@@ -339,7 +325,7 @@ export interface StoryboardUIState {
     totalEpisodes: number;
     currentEpisode: string;
   };
-  currentStage: 'director_analysis' | 'art_design' | 'storyboard_writing' | 'storyboard_grid' | 'completed';
+  currentStage: 'director_analysis' | 'art_design' | 'storyboard_writing' | 'completed';
 
   directorAnalysis: {
     status: 'idle' | 'generating' | 'reviewing' | 'completed';
@@ -352,12 +338,6 @@ export interface StoryboardUIState {
     status: 'idle' | 'generating' | 'reviewing' | 'completed';
     characters: CharacterPrompt[];
     scenes: ScenePrompt[];
-    reviewStatus: ReviewStatus;
-  };
-
-  storyboardGrid: {
-    status: 'idle' | 'generating' | 'reviewing' | 'completed';
-    data: StoryboardGrid | null;
     reviewStatus: ReviewStatus;
   };
 

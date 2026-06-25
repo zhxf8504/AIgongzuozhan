@@ -79,8 +79,43 @@ async function generateTextWithVolcano(prompt: string): Promise<string> {
   }
 }
 
-export const generateImagePrompt = async (info: string, type: 'character' | 'scene', style: string) => {
-  // 风格映射表：中文 -> 英文详细描述
+// ========== 物品节点专属工具函数 ==========
+
+// 物品节点专属提示词模板（固定布局 + 风格化渲染）
+const buildItemLayoutPrompt = (itemDesc: string, styleDescription: string): string => {
+  return `帮我生成图片：
+
+1. 中央区域（主视图）：
+画面中央并排展示该产品的标准三视图，包含正视图、侧视图、背视图/俯视图（根据产品类型选择，默认为背视图以匹配参考图），比例精准。产品外观特征：${itemDesc}。
+
+2. 左上角（材质与配色板）：
+带有视觉引导感，展示该产品的 4 个核心材质球与配色方案。
+
+3. 右上角或侧边（零部件拆解）：
+展示该产品的核心组件或可拆卸配件的爆炸图/独立图。
+
+4. 右下角（状态变化/局部特写）：
+呈 2x3 网格排版的 6 个独立方框，展示产品的不同工作状态或局部细节特写。
+
+渲染与画质：
+${styleDescription}，高精度渲染，光影干净均匀，工作室影棚打光（Studio lighting），硬核工业设计排版风格，8K超高分辨率，细节拉满。`;
+};
+
+// 物品类型风格映射表（中文 -> 英文详细描述）
+const itemTypeMap: Record<string, string> = {
+  '真人写实': 'photorealistic, realistic product photography, high detail, professional photo shoot, natural lighting, cinematic quality',
+  '日漫': 'Japanese anime style product illustration, anime art, manga illustration style, vibrant colors, clean lines, stylized product design',
+  '韩漫': 'Korean manhwa style product art, webtoon art, detailed digital painting, soft shading, modern product illustration',
+  '国漫': 'Chinese animation style product design, donghua art, traditional Chinese aesthetics, elegant design, cultural elements in product',
+  '皮克斯': 'Pixar 3D animation style, cute and expressive product design, smooth 3D render, warm lighting, family-friendly product aesthetic',
+  '美漫': 'American comic book style product art, Marvel/DC art, bold lines, dynamic poses, dramatic shadows, vibrant colors',
+  '恐怖': 'horror style product design, dark atmosphere, eerie lighting, unsettling details, creepy aesthetic, gothic product elements'
+};
+
+// ===========================================
+
+export const generateImagePrompt = async (info: string, type: 'character' | 'scene' | 'item', style: string) => {
+  // 通用风格映射表：中文 -> 英文详细描述
   const styleMap: Record<string, string> = {
     '真人写实': 'photorealistic, realistic photography, high detail, professional photo shoot, natural lighting, real human features, cinematic quality',
     '日漫': 'Japanese anime style, anime art, manga illustration, vibrant colors, expressive eyes, clean lines, 2D animation style',
@@ -114,6 +149,34 @@ This is a CHARACTER TURNAROUND DRAWING with grid paper background, showing compr
 Layout: All elements arranged on grid paper background in a clear, organized character design sheet format.`;
 
   const additionalRequirements = type === 'character' ? characterTurnaroundTemplate : '';
+
+  // 物品类型：使用物品专属布局模板 + 风格化渲染
+  if (type === 'item') {
+    const itemStyleDescription = itemTypeMap[style] || styleDescription;
+    const itemPrompt = buildItemLayoutPrompt(info, itemStyleDescription);
+
+    // 尝试调用 AI 优化提示词
+    try {
+      const aiOptimizedPrompt = await generateTextWithVolcano(itemPrompt);
+      if (aiOptimizedPrompt && aiOptimizedPrompt.trim().length > 0) {
+        safeLog('\n✨ ========== 物品提示词生成 ==========');
+        safeLog('🎨 风格:', style, '→', itemStyleDescription.substring(0, 80) + '...');
+        safeLog('📝 输入信息长度:', info.length, '字符');
+        safeLog('✅ AI优化提示词成功, 长度:', aiOptimizedPrompt.length);
+        safeLog('========================================\n');
+        return aiOptimizedPrompt;
+      }
+    } catch (error) {
+      safeError('❌ [物品] AI优化提示词异常，使用原始提示词:', error);
+    }
+
+    safeLog('\n✨ ========== 物品提示词生成 ==========');
+    safeLog('🎨 风格:', style, '→', itemStyleDescription.substring(0, 80) + '...');
+    safeLog('📝 物品描述:', info.length, '字符');
+    safeLog('✅ 使用物品专属布局模板 + 风格化渲染');
+    safeLog('========================================\n');
+    return itemPrompt;
+  }
 
   const promptInstruction = `Based on the following ${type} info, generate a detailed English prompt for image generation.
 
@@ -390,43 +453,30 @@ export const generateStoryboardPrompt = async (
   userNote: string = "",
   editPrompt: string = ""
 ) => {
-  // 判断是否有参考图，选择不同的模板
   const hasReferenceImages = referenceImages.length > 0;
 
-  // 模板1：有参考图 - 基于上游参考图生成分镜，保持角色一致性
-  const referenceBasedTemplate = `Based on the provided reference images (Image 1 to Image ${referenceImages.length}), generate a professional storyboard grid. All panels must maintain consistent character appearance, clothing, and environment with the reference images. 16:9 aspect ratio for all panels. No text, no subtitles, no captions in the image. consistent character design, visual continuity across all panels, highly detailed, professional storyboard, 8K resolution.`;
+  // 合并用户内容
+  const userContent = [userNote, editPrompt]
+    .filter(s => s && s.trim())
+    .join('\n\n')
+    .trim();
 
-  // 模板2：无参考图 - 纯文本生成分镜
-  const textOnlyTemplate = `Generate a professional storyboard grid with multiple panels showing different scenes and angles. 16:9 aspect ratio for all panels. No text, no subtitles, no captions in the image. Maintain consistent character design and visual style across all panels, highly detailed, professional storyboard, cinematic composition, 8K resolution.`;
+  let finalPrompt: string;
 
-  // 系统保真提示词（v3.1.0）：仅在有参考图时使用
-  const systemFidelityPrompt = `严格保持参考图中的人物五官（脸型、眼睛大小、鼻梁高度、嘴巴形状）、发型、服装颜色和款式完全一致，禁止五官变形，禁止比例失调，禁止风格突变。Strictly preserve all facial features (face shape, eye size, nose bridge height, mouth shape), hairstyle, clothing color and style from the reference images. Absolutely no facial distortion, no proportion changes, no style shifts. Each panel must show the exact same character appearance.`;
-
-  // 根据是否有参考图选择模板
-  let finalPrompt = hasReferenceImages ? referenceBasedTemplate : textOnlyTemplate;
-
-  // 只有在有参考图时才追加系统保真提示词
-  if (hasReferenceImages) {
-    finalPrompt += ` ${systemFidelityPrompt}`;
+  if (userContent) {
+    // 用户有填写提示词 → 原样直发，与 GPT 官网行为一致
+    finalPrompt = userContent;
+  } else {
+    // 用户没写提示词 → 回退最小默认模板（无"禁止文字"约束）
+    finalPrompt = hasReferenceImages
+      ? `基于提供的参考图生成分镜，保持角色一致性，16:9 宽高比，高质量，专业电影感构图。`
+      : `生成分镜，16:9 宽高比，高质量，专业电影感构图。`;
   }
 
-  if (userNote && userNote.trim()) {
-    finalPrompt += ` ${userNote.trim()}`;
-  }
-
-  if (editPrompt && editPrompt.trim()) {
-    finalPrompt += ` ${editPrompt.trim()}`;
-  }
-
-  console.log('[分镜] 提示词拼接完成 (v3.3.0 支持多参考图模式):');
-  console.log('  - 模式:', hasReferenceImages ? `多参考图模式 (${referenceImages.length} 张)` : '纯文本模式');
-  console.log('  - 固定模板长度:', hasReferenceImages ? referenceBasedTemplate.length : textOnlyTemplate.length);
-  if (hasReferenceImages) {
-    console.log('  - 系统保真提示词长度:', systemFidelityPrompt.length);
-  }
-  console.log('  - 用户补充说明(userNote):', userNote || '(空)');
-  console.log('  - 编辑提示词(prompt):', editPrompt || '(空)');
-  console.log('  - 最终提示词长度:', finalPrompt.length);
+  console.log('[分镜] 提示词生成完成 (v4.0 还原直发):');
+  console.log('  - 有参考图:', hasReferenceImages);
+  console.log('  - 用户内容:', userContent ? `${userContent.length} 字符` : '(空)');
+  console.log('  - 最终提示词:', finalPrompt.substring(0, 200) || '(空)');
 
   return finalPrompt;
 };

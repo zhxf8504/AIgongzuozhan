@@ -18,6 +18,7 @@ import pool from '../database/pool';
 import { ReviewService } from '../services/ReviewService';
 import { PointsModel } from '../models/PointsModel';
 import { PricingService } from '../services/PricingService';
+import { randomUUID } from 'crypto';
 
 // 各功能点数消耗参考值（已由 PricingService 动态查询替代，仅保留作文档参考）
 // const POINTS_COST = {
@@ -28,6 +29,104 @@ import { PricingService } from '../services/PricingService';
 // };
 
 export class StoryboardController {
+  // ===========================================
+  // v4.5 统一退点：任务行 + 扣点同事务辅助方法
+  // ===========================================
+  //
+  // 五审-5 红线：StoryboardController 只就地替换「扣点 / 退点」片段，
+  //   force=true / project.name / visual_style / directorAnalysis / 审核 / 进度更新
+  //   等主业务逻辑一行不动。
+  //
+  // 设计：每个阶段在调用 AI 服务前，用本方法在【同一事务】内：
+  //   1) 建 generation_tasks(status='running') 任务行，related_id = UUID 幂等键；
+  //   2) 扣点（consumePoints 复用同事务）；
+  //   3) 把消费流水 ID 写回任务行 consume_record_id（绑定退款金额来源）。
+  // 任意一步失败整体回滚（余额不足不会留下脏任务行）。
+  // AI 成功 -> markTaskSucceeded；AI 失败 -> markTaskFailed，
+  //   退点由 SyncRefundChecker 读 failed + consume_record_id NOT NULL 异步执行
+  //   （不再在 catch 内直接 refundPoints，避免与统一服务竞争 / 旧签名不兼容）。
+
+  /**
+   * 建任务行 + 扣点 + 绑定消费流水（同事务）。
+   * @returns { taskRowId, relatedId, consumeRecordId }
+   * @throws err.code='INSUFFICIENT_BALANCE'（余额不足，调用方返回 402）
+   */
+  private static async chargeWithTask(params: {
+    userId: number;
+    type: string;          // 'director_analysis' / 'art_design' / 'seedance_prompts' / 'storyboard_grid'
+    points: number;
+    description: string;
+  }): Promise<{ taskRowId: number; relatedId: string; consumeRecordId: number }> {
+    const { userId, type, points, description } = params;
+    const relatedId = `storyboard:${type}:${userId}:${randomUUID()}`;
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      // 1) 建任务行（running）
+      const taskRes = await client.query(
+        `INSERT INTO generation_tasks
+           (user_id, type, status, points_cost, related_id, prompt, created_at, updated_at)
+         VALUES ($1, $2, 'running', $3, $4, $5, NOW(), NOW())
+         RETURNING id`,
+        [userId, type, points, relatedId, description]
+      );
+      const taskRowId = taskRes.rows[0].id;
+
+      // 2) 扣点（复用同事务；余额不足抛 INSUFFICIENT_BALANCE，整体回滚）
+      const consumeRecord = await PointsModel.consumePoints(
+        userId,
+        points,
+        description,
+        relatedId,   // 消费流水 related_id 与任务行一致（统一服务校验依据）
+        client
+      );
+
+      // 3) 回写 consume_record_id（退款金额来源）
+      await client.query(
+        `UPDATE generation_tasks SET consume_record_id = $1, updated_at = NOW() WHERE id = $2`,
+        [consumeRecord.id, taskRowId]
+      );
+
+      await client.query('COMMIT');
+      return { taskRowId, relatedId, consumeRecordId: consumeRecord.id };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** AI 成功后标记任务完成 */
+  private static async markTaskSucceeded(taskRowId: number): Promise<void> {
+    try {
+      await pool.query(
+        `UPDATE generation_tasks
+           SET status = 'completed', completed_at = NOW(), updated_at = NOW()
+         WHERE id = $1`,
+        [taskRowId]
+      );
+    } catch (e) {
+      console.error('[markTaskSucceeded] 更新任务状态失败:', e);
+    }
+  }
+
+  /** AI 失败后标记任务 failed（退点交 SyncRefundChecker 异步处理） */
+  private static async markTaskFailed(taskRowId: number, errorMessage: string): Promise<void> {
+    try {
+      await pool.query(
+        `UPDATE generation_tasks
+           SET status = 'failed', error_message = $2, updated_at = NOW()
+         WHERE id = $1 AND status = 'running'`,
+        [taskRowId, errorMessage.slice(0, 500)]
+      );
+    } catch (e) {
+      console.error('[markTaskFailed] 更新任务状态失败:', e);
+    }
+  }
+
   // ===========================================
   // 项目管理
   // ===========================================
@@ -199,6 +298,7 @@ export class StoryboardController {
    * 支持 force=true 参数强制重新生成
    */
   static async generateDirectorAnalysis(req: AuthRequest, res: Response) {
+    let dirTaskRowId: number | undefined; // v4.5：失败时标记任务 failed，退点交 SyncRefundChecker
     try {
       const userId = req.user?.userId;
       if (!userId) {
@@ -277,17 +377,18 @@ export class StoryboardController {
         return res.status(400).json({ error: `Script not found for episode ${episode}` });
       }
 
-      // 扣除点数（动态价格）
+      // 扣除点数（动态价格）—— v4.5：建任务行 + 扣点 + 绑定消费流水（同事务）
       const directorAnalysisPoints = await PricingService.getPrice('director_analysis', req.user?.agentId);
       try {
-        await PointsModel.consumePoints(
+        const charge = await StoryboardController.chargeWithTask({
           userId,
-          directorAnalysisPoints,
-          `导演分析 - ${project.name} 第${episode}集`,
-          String(projectId)
-        );
+          type: 'director_analysis',
+          points: directorAnalysisPoints,
+          description: `导演分析 - ${project.name} 第${episode}集`,
+        });
+        dirTaskRowId = charge.taskRowId;
       } catch (pointsError: any) {
-        if (pointsError.message === 'Insufficient points balance') {
+        if (pointsError.code === 'INSUFFICIENT_BALANCE' || pointsError.message === 'Insufficient points balance') {
           return res.status(402).json({ error: '点数不足，请充值后再试' });
         }
         throw pointsError;
@@ -325,6 +426,9 @@ export class StoryboardController {
         episode
       );
 
+      // v4.5：AI 成功，标记任务完成
+      if (dirTaskRowId) await StoryboardController.markTaskSucceeded(dirTaskRowId);
+
       return res.json({
         message: 'Director analysis generated successfully',
         analysis,
@@ -334,23 +438,11 @@ export class StoryboardController {
       });
     } catch (error) {
       console.error('Generate director analysis error:', error);
-      // v3.14.1：生成失败时返还点数
-      try {
-        const userId = req.user?.userId;
-        if (userId) {
-          const refundPoints = await PricingService.getPrice('director_analysis', req.user?.agentId);
-          await PointsModel.refundPoints(
-            userId,
-            refundPoints,
-            `导演分析生成失败返还 - 项目${req.params.id}`,
-            String(req.params.id)
-          );
-          console.log(`[Refund] 导演分析生成失败，已返还 ${refundPoints} 点给用户 ${userId}`);
-        }
-      } catch (refundError) {
-        console.error('Refund points error:', refundError);
+      // v4.5：标记任务 failed，退点交 SyncRefundChecker 异步执行（绑定 consume_record_id）
+      if (dirTaskRowId) {
+        await StoryboardController.markTaskFailed(dirTaskRowId, error instanceof Error ? error.message : '导演分析生成失败');
       }
-      return res.status(500).json({ error: '导演分析生成失败，点数已返还' });
+      return res.status(500).json({ error: '导演分析生成失败，点数将自动返还' });
     }
   }
 
@@ -459,6 +551,7 @@ export class StoryboardController {
    * 支持 force=true 参数强制重新生成
    */
   static async generateArtDesign(req: AuthRequest, res: Response) {
+    let artTaskRowId: number | undefined; // v4.5：失败标记任务 failed，退点交 SyncRefundChecker
     try {
       const userId = req.user?.userId;
       if (!userId) {
@@ -582,20 +675,28 @@ export class StoryboardController {
       // 需要生成：调用服化道设计服务
       console.log('[服化道设计] 需要生成，调用服务...');
 
-      // 扣除点数（动态价格）
+      // 扣除点数（动态价格）—— v4.5：建任务行 + 扣点 + 绑定消费流水（同事务）
       const artDesignPoints = await PricingService.getPrice('art_design', req.user?.agentId);
       try {
-        await PointsModel.consumePoints(
+        const charge = await StoryboardController.chargeWithTask({
           userId,
-          artDesignPoints,
-          `服化道设计 - ${project.name} 第${episode}集`,
-          String(projectId)
-        );
+          type: 'art_design',
+          points: artDesignPoints,
+          description: `服化道设计 - ${project.name} 第${episode}集`,
+        });
+        artTaskRowId = charge.taskRowId;
       } catch (pointsError: any) {
-        if (pointsError.message === 'Insufficient points balance') {
+        if (pointsError.code === 'INSUFFICIENT_BALANCE' || pointsError.message === 'Insufficient points balance') {
           return res.status(402).json({ error: '点数不足，请充值后再试' });
         }
         throw pointsError;
+      }
+
+      // 强制重新生成时，先清除该项目的旧记录，避免历史垃圾数据混入导致 @图片N 编号错乱
+      if (force) {
+        await pool.query('DELETE FROM character_prompts WHERE project_id = $1', [projectId]);
+        await pool.query('DELETE FROM scene_prompts WHERE project_id = $1', [projectId]);
+        console.log(`[服化道设计] force=true，已清除项目 ${projectId} 的旧角色/场景记录`);
       }
 
       // 如果是强制重新生成，传入完整的角色和场景列表
@@ -656,6 +757,9 @@ export class StoryboardController {
         episode
       );
 
+      // v4.5：AI 成功，标记任务完成
+      if (artTaskRowId) await StoryboardController.markTaskSucceeded(artTaskRowId);
+
       return res.json({
         message: force ? 'Art design regenerated successfully' : 'Art design generated successfully',
         characters: charactersToReturn,
@@ -665,23 +769,11 @@ export class StoryboardController {
       });
     } catch (error) {
       console.error('Generate art design error:', error);
-      // v3.14.1：生成失败时返还点数
-      try {
-        const userId = req.user?.userId;
-        if (userId) {
-          const artRefundPoints = await PricingService.getPrice('art_design', req.user?.agentId);
-          await PointsModel.refundPoints(
-            userId,
-            artRefundPoints,
-            `服化道设计生成失败返还 - 项目${req.params.id}`,
-            String(req.params.id)
-          );
-          console.log(`[Refund] 服化道设计生成失败，已返还 ${artRefundPoints} 点给用户 ${userId}`);
-        }
-      } catch (refundError) {
-        console.error('Refund points error:', refundError);
+      // v4.5：标记任务 failed，退点交 SyncRefundChecker 异步执行（绑定 consume_record_id）
+      if (artTaskRowId) {
+        await StoryboardController.markTaskFailed(artTaskRowId, error instanceof Error ? error.message : '服化道设计生成失败');
       }
-      return res.status(500).json({ error: '服化道设计生成失败，点数已返还' });
+      return res.status(500).json({ error: '服化道设计生成失败，点数将自动返还' });
     }
   }
 
@@ -809,6 +901,7 @@ export class StoryboardController {
    * 支持 force=true 参数强制重新生成
    */
   static async generateSeedancePrompts(req: AuthRequest, res: Response) {
+    let seedanceTaskRowId: number | undefined; // v4.5：失败标记任务 failed，退点交 SyncRefundChecker
     try {
       const userId = req.user?.userId;
       if (!userId) {
@@ -877,17 +970,18 @@ export class StoryboardController {
       const characters = await CharacterPromptModel.listByProject(projectId);
       const scenes = await ScenePromptModel.listByProject(projectId);
 
-      // 扣除点数（动态价格）
+      // 扣除点数（动态价格）—— v4.5：建任务行 + 扣点 + 绑定消费流水（同事务）
       const seedancePromptsPoints = await PricingService.getPrice('seedance_prompts', req.user?.agentId);
       try {
-        await PointsModel.consumePoints(
+        const charge = await StoryboardController.chargeWithTask({
           userId,
-          seedancePromptsPoints,
-          `分镜编写 - ${project.name} 第${episode}集`,
-          String(projectId)
-        );
+          type: 'seedance_prompts',
+          points: seedancePromptsPoints,
+          description: `分镜编写 - ${project.name} 第${episode}集`,
+        });
+        seedanceTaskRowId = charge.taskRowId;
       } catch (pointsError: any) {
-        if (pointsError.message === 'Insufficient points balance') {
+        if (pointsError.code === 'INSUFFICIENT_BALANCE' || pointsError.message === 'Insufficient points balance') {
           return res.status(402).json({ error: '点数不足，请充值后再试' });
         }
         throw pointsError;
@@ -932,6 +1026,9 @@ export class StoryboardController {
         episode
       );
 
+      // v4.5：AI 成功，标记任务完成
+      if (seedanceTaskRowId) await StoryboardController.markTaskSucceeded(seedanceTaskRowId);
+
       return res.json({
         message: 'Seedance prompts generated successfully',
         prompts: result.prompts,
@@ -941,23 +1038,11 @@ export class StoryboardController {
       });
     } catch (error) {
       console.error('Generate Seedance prompts error:', error);
-      // v3.14.1：生成失败时返还点数
-      try {
-        const userId = req.user?.userId;
-        if (userId) {
-          const seedanceRefundPoints = await PricingService.getPrice('seedance_prompts', req.user?.agentId);
-          await PointsModel.refundPoints(
-            userId,
-            seedanceRefundPoints,
-            `分镜编写生成失败返还 - 项目${req.params.id}`,
-            String(req.params.id)
-          );
-          console.log(`[Refund] 分镜编写生成失败，已返还 ${seedanceRefundPoints} 点给用户 ${userId}`);
-        }
-      } catch (refundError) {
-        console.error('Refund points error:', refundError);
+      // v4.5：标记任务 failed，退点交 SyncRefundChecker 异步执行（绑定 consume_record_id）
+      if (seedanceTaskRowId) {
+        await StoryboardController.markTaskFailed(seedanceTaskRowId, error instanceof Error ? error.message : '分镜编写生成失败');
       }
-      return res.status(500).json({ error: '分镜编写生成失败，点数已返还' });
+      return res.status(500).json({ error: '分镜编写生成失败，点数将自动返还' });
     }
   }
 
@@ -1262,6 +1347,7 @@ export class StoryboardController {
   static async generateStoryboardGrid(req: AuthRequest, res: Response) {
     let userId: number | undefined;
     let consumedPoints = 0;
+    let storyboardTaskRowId: number | undefined; // v4.5：失败标记任务 failed，退点交 SyncRefundChecker
     try {
       userId = req.user?.userId;
       if (!userId) {
@@ -1378,21 +1464,31 @@ export class StoryboardController {
         return res.status(400).json({ error: 'Art design (characters/scenes) not found, please complete art design stage first' });
       }
 
-      // v3.14.1：故事分镜动态价格
+      // v3.14.1：故事分镜动态价格 —— v4.5：建任务行 + 扣点 + 绑定消费流水（同事务）
       consumedPoints = await PricingService.getPrice('storyboard_grid', req.user?.agentId);
       try {
-        await PointsModel.consumePoints(
+        const charge = await StoryboardController.chargeWithTask({
           userId,
-          consumedPoints,
-          `故事分镜 - ${project.name} 第${episode}集`,
-          String(projectId)
-        );
+          type: 'storyboard_grid',
+          points: consumedPoints,
+          description: `故事分镜 - ${project.name} 第${episode}集`,
+        });
+        storyboardTaskRowId = charge.taskRowId;
       } catch (pointsError: any) {
-        if (pointsError.message === 'Insufficient points balance') {
+        if (pointsError.code === 'INSUFFICIENT_BALANCE' || pointsError.message === 'Insufficient points balance') {
           return res.status(402).json({ error: '点数不足，请充值后再试' });
         }
         throw pointsError;
       }
+
+      // v3.15.2：force=true 时自动删除该集所有旧分镜数据
+      if (force) {
+        const deletedCount = await StoryboardGridModel.deleteByEpisode(projectId, episode);
+        console.log(`[故事分镜] force=true，已删除该集 ${deletedCount} 条旧分镜记录`);
+      }
+
+      // v3.15.0：读取导演分析，用于新格式提示词（片名、调性色调、道具提取）
+      const directorAnalysis = await DirectorAnalysisModel.findByEpisode(projectId, episode);
 
       // v3.11.0：调用按节拍故事分镜生成服务
       const grids = await StoryboardGridService.generatePerBeatGrids(
@@ -1401,7 +1497,10 @@ export class StoryboardController {
         seedancePrompts,
         characters,
         scenes,
-        project.visual_style
+        project.visual_style,
+        project.name,           // projectName（片名）
+        directorAnalysis?.global_style, // globalStyle（全集统一全局风格段）
+        directorAnalysis || undefined        // DirectorAnalysis（节拍时长、道具提取）
       );
 
       // v3.11.0：整集统一审核 —— 业务+合规各一次，结果同步到所有节拍记录
@@ -1446,6 +1545,9 @@ export class StoryboardController {
       // 重新拉取一次（带最新审核状态）
       const finalGrids = await StoryboardGridModel.listPerBeatByEpisode(projectId, episode);
 
+      // v4.5：AI 成功，标记任务完成
+      if (storyboardTaskRowId) await StoryboardController.markTaskSucceeded(storyboardTaskRowId);
+
       return res.json({
         message: 'Per-segment storyboard grids generated successfully',
         grids: finalGrids,
@@ -1455,20 +1557,11 @@ export class StoryboardController {
       });
     } catch (error) {
       console.error('Generate storyboard grid error:', error);
-      // 生成失败时返还点数（按实际扣除量）
-      try {
-        if (userId && consumedPoints > 0) {
-          await PointsModel.refundPoints(
-            userId, consumedPoints,
-            `故事分镜生成失败返还 - 项目${req.params.id}`,
-            String(req.params.id)
-          );
-          console.log(`[Refund] 故事分镜生成失败，已返还 ${consumedPoints} 点给用户 ${userId}`);
-        }
-      } catch (refundError) {
-        console.error('Refund points error:', refundError);
+      // v4.5：标记任务 failed，退点交 SyncRefundChecker 异步执行（绑定 consume_record_id）
+      if (storyboardTaskRowId) {
+        await StoryboardController.markTaskFailed(storyboardTaskRowId, error instanceof Error ? error.message : '故事分镜生成失败');
       }
-      return res.status(500).json({ error: '故事分镜生成失败，点数已返还' });
+      return res.status(500).json({ error: '故事分镜生成失败，点数将自动返还' });
     }
   }
 
