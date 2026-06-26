@@ -1,0 +1,3 @@
+# 部署/运维脚本强制 LF 换行，避免 Windows CRLF 导致线上 bash 执行失败
+deploy-frontend.sh text eol=lf
+*.sh text eol=lf
