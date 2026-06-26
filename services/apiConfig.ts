@@ -59,6 +59,11 @@ export const POLLO_CONFIG: APIConfig = {
 // 模型映射
 export const MODEL_MAPPING = {
   // KegeAI 图片模型
+  'gpt-image-2': {
+    engine: 'kegeai',
+    actualModel: 'gpt-image-2',
+    type: 'image'
+  },
   'gemini-3-pro-image-preview': {
     engine: 'kegeai',
     actualModel: 'gemini-3-pro-image-preview',
@@ -71,9 +76,9 @@ export const MODEL_MAPPING = {
   },
 
   // Volcano 图片模型
-  'doubao-seedream-4-5-251128': {
+  'doubao-seedream-5-0-260128': {
     engine: 'volcano',
-    actualModel: 'doubao-seedream-4-5-251128',
+    actualModel: 'doubao-seedream-5-0-260128',
     type: 'image'
   },
 
