@@ -461,7 +461,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
     // 根据节点类型确定轮询间隔
     const pollIntervalMs = isSeedance ? 10000 : 120000; // Seedance 10s, 其他 2min
-    const maxWaitMs = isSeedance ? 900 * 1000 : 600 * 1000; // Seedance 15min, 其他 10min
+    // v4.5 兜底退点时序安全：真人模型(ZIYOU_VIDEO)轮询上限 10 分钟，必须 < 后端兜底退点窗口 15 分钟，
+    // 确保「成功 → settle」一定先于兜底误退。
+    const maxWaitMs = 600 * 1000; // 10min（Seedance/DETAIL_REFINE/MULTI_ANGLE 统一）
     const pollStartTime = Date.now();
 
     const pollTaskStatus = async () => {
@@ -479,11 +481,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
           onUpdateContent({
             ...node.content,
             status: 'timeout',
-            errorMessage: `生成超时（已等待15分钟）\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。\n任务ID: ${taskId}`,
+            errorMessage: `生成超时（已等待10分钟）\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。\n任务ID: ${taskId}`,
             taskId,
           });
           setIsProcessing(false);
-          alert(`⏱️ 生成超时（15分钟）\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。\n任务ID: ${taskId}`);
+          alert(`⏱️ 生成超时（10分钟）\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。\n任务ID: ${taskId}`);
         }
         return;
       }
@@ -511,6 +513,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
             onUpdateContent({ ...node.content, videos: [{ url: videoUrl, prompt: '' }], status: 'completed', taskId });
             console.log('✅ [Seedance 2.0 真人模型] 完成:', taskId);
 
+            // v4.5：生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退。
+            // ⚠️ resume 路径下内存 ref 已被刷新重置，必须从持久化的 node.content.consumeRecordId 取值。
+            const settleRecordId = consumeRecordIdRef.current || node.content?.consumeRecordId;
+            if (onSettlePoints && settleRecordId) {
+              onSettlePoints(settleRecordId).catch(() => {});
+            }
+
             if (videoUrl) {
               autoSaveGeneratedMedia({
                 mediaUrl: videoUrl,
@@ -524,7 +533,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
           } else if (task.status === 'FAILED') {
             clearInterval(pollTimer);
             if (refundedRef.current) {
-              console.log('[RH 轮询] 已退点过，跳过');
+              console.log('[RH 轮询] 已处理过失败，跳过');
               setIsProcessing(false);
               return;
             }
@@ -557,23 +566,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
             });
             console.error(`❌ [Seedance 2.0 真人模型] 失败:`, rawErrMsg);
 
-            try {
-              const refundToken = localStorage.getItem('dazzling_star_token');
-              const seedancePoints = PRICE_TABLE[nodeType] || 400;
-              const refundResp = await fetch('/api/runninghub/request-refund', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${refundToken}` },
-                body: JSON.stringify({ taskId, pointsCost: seedancePoints, failReason: rawErrMsg }),
-              });
-              const refundResult = await refundResp.json();
-              if (refundResult.refunded) {
-                console.log('✅ [Seedance 2.0 真人模型] 退点成功:', refundResult.message);
-              } else {
-                console.log('[Seedance 2.0 真人模型] 退点结果:', refundResult.message);
-              }
-            } catch (refundErr) {
-              console.error('❌ [Seedance 2.0 真人模型] 退点请求失败:', refundErr);
-            }
+            // v4.5：生成失败不前端退点、不 settle。consume 流水保持未结算，
+            // 由后端 OrphanConsumeRefundChecker 在 15 分钟内兜底自动退点（命中 `生成%视频%`）。
+            alert(`🎬 真人模型生成失败\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。\n\n错误详情：\n${detailedMessage}`);
 
             setIsProcessing(false);
           }
@@ -824,6 +819,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
   const [ziyouCursorPosition, setZiyouCursorPosition] = useState(0);
   const ziyouTextareaRef = useRef<HTMLTextAreaElement>(null);
   const ziyouPromptEditorScrollRef = useRef<HTMLDivElement>(null);
+
+  // STORYBOARD节点专属提示词编辑器状态（参照SEEDANCE模式）
+  const [showStoryboardPromptEditor, setShowStoryboardPromptEditor] = useState(false);
+  const [storyboardEditingPrompt, setStoryboardEditingPrompt] = useState('');
+  const [storyboardCursorPosition, setStoryboardCursorPosition] = useState(0);
+  const storyboardTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const storyboardPromptEditorScrollRef = useRef<HTMLDivElement>(null);
 
   // v3.0.5 分镜展开模式状态
   const [expandGridCellIndex, setExpandGridCellIndex] = useState<number | null>(null);
@@ -1453,7 +1455,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
     ziyouPollActiveRef.current = true;
     const taskId = node.content.taskId;
-    const MAX_WAIT_MS = 900 * 1000;
+    // v4.5：恢复轮询上限 10 分钟（600s）。
+    // RunningHub/真人模型走「消费流水兜底」退点（成功 settle、失败/超时不 settle，后端 15 分钟兜底自动退），
+    // 故前端轮询上限必须 < 兜底窗口 15 分钟，确保「成功必先 settle」，绝不被兜底误退。
+    // SD2 走任务表 /api/sd2/request-refund 退点，与窗口无关，10 分钟同样安全。
+    const MAX_WAIT_MS = 600 * 1000;
     const pollStartTime = Date.now();
 
     // 根据引擎类型判断轮询方式
@@ -1478,11 +1484,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
         clearInterval(resumeInterval);
         if (isSD2) {
           sd2PollActiveRef.current = false;
-          const errMsg = `SD2 生成超时（已等待15分钟）\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。\n任务ID: ${taskId}`;
+          const errMsg = `SD2 生成超时（已等待10分钟）\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。\n任务ID: ${taskId}`;
           onUpdateContent({ ...node.content, status: 'timeout', errorMessage: errMsg, taskId });
         } else {
           ziyouPollActiveRef.current = false;
-          const errMsg = `RunningHub 生成超时（已等待15分钟）\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。\n任务ID: ${taskId}`;
+          const errMsg = `RunningHub 生成超时（已等待10分钟）\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。\n任务ID: ${taskId}`;
           onUpdateContent({ ...node.content, status: 'timeout', errorMessage: errMsg, taskId });
         }
         return;
@@ -1586,6 +1592,13 @@ const NodeCard: React.FC<NodeCardProps> = ({
             const videoResult = task.results.find((r: any) => r.outputType === 'mp4') || task.results[0];
             onUpdateContent({ ...node.content, videos: [{ url: videoResult.url }], status: 'completed', taskId });
 
+            // v4.5：生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退。
+            // ⚠️ 恢复轮询场景内存 ref 已被刷新重置，必须从持久化的 node.content.consumeRecordId 取值。
+            const settleRecordId = consumeRecordIdRef.current || node.content?.consumeRecordId;
+            if (onSettlePoints && settleRecordId) {
+              onSettlePoints(settleRecordId).catch(() => {});
+            }
+
             if (videoResult.url) {
               autoSaveGeneratedMedia({
                 mediaUrl: videoResult.url,
@@ -1598,9 +1611,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
             clearInterval(resumeInterval);
             ziyouPollActiveRef.current = false;
             failed = true;
-            // 防重复退点
+            // 防重复处理
             if (refundedRef.current) {
-              console.log('[RH 恢复轮询] 已退点过，跳过');
+              console.log('[RH 恢复轮询] 已处理过失败，跳过');
               return;
             }
             refundedRef.current = true;
@@ -1621,33 +1634,11 @@ const NodeCard: React.FC<NodeCardProps> = ({
               rhSuggestedActions = '\n\n建议：\n1. 参考视频格式可能不兼容\n2. 尝试移除参考视频单独测试\n3. 检查视频文件大小是否超限';
             }
 
-            // 调用后端验证并退点（通过 taskId 去重）
-            const refundAmount = pointsCostRef.current || node.content.pointsCost || pointsCost;
             const errMsg = `${rhErrMsg}${rhSuggestedActions}`;
             onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
-            try {
-              const refundResp = await fetch('/api/runninghub/request-refund', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'Authorization': `Bearer ${localStorage.getItem('dazzling_star_token')}`,
-                },
-                body: JSON.stringify({
-                  taskId,
-                  pointsCost: refundAmount,
-                  failReason: rhErrMsg,
-                }),
-              });
-              const refundData = await refundResp.json();
-              if (refundData.success && refundData.refunded) {
-                alert(`🎬 真人模型生成失败（页面刷新后恢复轮询检测到）\n已退回 ${refundAmount} 点\n\n错误详情：\n${errMsg}`);
-              } else {
-                alert(`🎬 真人模型生成失败\n\n${refundData.message || '点数未退回'}\n\n错误详情：\n${errMsg}`);
-              }
-            } catch (refundErr) {
-              console.error('[RH 恢复轮询] 退点请求失败:', refundErr);
-              alert(`🎬 真人模型生成失败\n退点请求失败，请联系管理员\n任务ID: ${taskId}\n\n错误详情：\n${errMsg}`);
-            }
+            // v4.5：生成失败不前端退点、不 settle。consume 流水保持未结算，
+            // 由后端 OrphanConsumeRefundChecker 在 15 分钟内兜底自动退点（命中 `生成%视频%`）。
+            alert(`🎬 真人模型生成失败（页面刷新后恢复轮询检测到）\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。\n\n错误详情：\n${errMsg}`);
           }
         }
 
@@ -1906,8 +1897,19 @@ const NodeCard: React.FC<NodeCardProps> = ({
         upstreamNodes.forEach(upstreamNode => {
           let nodeImages: string[] = [];
           if (upstreamNode.content.uploadedUrls && upstreamNode.content.uploadedUrls.length > 0) {
-            // 上传下载节点：收集所有已上传的URL
-            nodeImages = upstreamNode.content.uploadedUrls;
+            // 上传下载节点：按连线 imageIndex 精确取图，与 SEEDANCE_MULTIMODAL 逻辑一致
+            const urls = upstreamNode.content.uploadedUrls;
+            const incomingConnections = connections.filter(
+              c => c.targetId === node.id && c.sourceId === upstreamNode.id
+            );
+            if (incomingConnections.length > 0) {
+              incomingConnections.forEach(conn => {
+                const index = Math.min(conn.imageIndex ?? 0, urls.length - 1);
+                nodeImages.push(urls[index]);
+              });
+            } else if (urls.length > 0) {
+              nodeImages.push(urls[0]);
+            }
             console.log(`[分镜] 上游节点[${upstreamNode.id.slice(-6)}] 是上传下载节点，图片数量:`, nodeImages.length);
           } else if (upstreamNode.content.upscaledImages && upstreamNode.content.upscaledImages.length > 0) {
             // 超分节点：收集所有超分后的图片
@@ -1935,8 +1937,8 @@ const NodeCard: React.FC<NodeCardProps> = ({
           });
         });
 
-        // v3.3.1 支持多参考图模式：收集所有上游图片（最多16张）
-        const referenceImages = allReferenceImages.slice(0, 16);
+        // 支持多参考图模式：收集所有上游图片（最多9张，与引用计数上限一致）
+        const referenceImages = allReferenceImages.slice(0, 9);
 
         // 提示用户当前模式
         if (referenceImages.length === 0) {
@@ -1965,9 +1967,33 @@ const NodeCard: React.FC<NodeCardProps> = ({
         // 获取编辑提示词内容（编辑提示词弹窗）
         const editPrompt = node.content.prompt || '';
 
+        // 解析提示词中的 [图N] 标记，构造 orderedReferenceImages（按引用顺序去重）
+        const tagMatches = [...editPrompt.matchAll(/\[图(\d+)\]/g)];
+        let orderedReferenceImages: string[];
+        if (tagMatches.length > 0) {
+          // 有 [图N] 标记：按标记顺序提取对应图片，去重
+          const seen = new Set<string>();
+          orderedReferenceImages = [];
+          tagMatches.forEach(match => {
+            const idx = parseInt(match[1], 10) - 1; // [图1] -> index 0
+            const img = referenceImages[idx];
+            if (img && !seen.has(img)) {
+              seen.add(img);
+              orderedReferenceImages.push(img);
+            }
+          });
+          // 若标记对应的图片不存在（比如[图5]但只有3张），回退到全部referenceImages
+          if (orderedReferenceImages.length === 0) {
+            orderedReferenceImages = referenceImages;
+          }
+        } else {
+          // 无标记：保持原有行为（全部参考图）
+          orderedReferenceImages = referenceImages;
+        }
+
         // 生成分镜提示词（固定模板 + userNote + prompt）
         const storyboardPrompt = await generateStoryboardPrompt(
-          referenceImages,
+          orderedReferenceImages,
           userNote,
           editPrompt
         );
@@ -1976,7 +2002,7 @@ const NodeCard: React.FC<NodeCardProps> = ({
         const model = node.content.model || 'gpt-image-2';
         const storyboardImage = await generateStoryboardImage(
           storyboardPrompt,
-          referenceImages,
+          orderedReferenceImages,
           node.content.aspectRatio || '16:9',
           model
         );
@@ -3505,14 +3531,18 @@ const NodeCard: React.FC<NodeCardProps> = ({
           const pointsPerSecond = await getDynamicPrice(runningHubModelId);
           const finalPerSecond = pointsPerSecond !== 50 ? pointsPerSecond : 1000;
           const pointsCost = Math.ceil(duration * finalPerSecond);
-          const success = await onConsumePoints(pointsCost, `真人模型生成视频（${runResolution}，${duration}秒，${referenceImages.length}张参考图，${referenceVideoUrls.length}个参考视频，${referenceAudioUrls.length}个参考音频）`);
+          // v4.5 兜底退点：description 以「生成」开头以命中 OrphanConsumeRefundChecker 的 `生成%视频%` 模式，
+          // 与 CHARACTER 同款「消费流水兜底」模型对齐（失败/超时不 settle → 后端 15 分钟内自动退点）。
+          const success = await onConsumePoints(pointsCost, `生成真人模型视频（${runResolution}，${duration}秒，${referenceImages.length}张参考图，${referenceVideoUrls.length}个参考视频，${referenceAudioUrls.length}个参考音频）`);
           if (!success) return;
           consumeRecordIdRef.current = success;
 
-          // 保存 pointsCost 到 node.content，防止跨节点变量污染
+          // 保存 pointsCost 与 consumeRecordId 到 node.content，便于成功结算/兜底退点绑定。
+          // ⚠️ consumeRecordId 必须持久化：页面刷新后 resume 轮询依赖它在成功时 settle，避免被兜底误退。
           onUpdateContent({
             ...node.content,
             pointsCost,
+            consumeRecordId: success,
             status: 'processing',
             taskId: '',
           });
@@ -3596,7 +3626,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
             onUpdateContent({ ...node.content, taskId, status: 'processing' });
 
-            const MAX_WAIT_MS = 900 * 1000; // 最长等待900秒（15分钟）
+            // v4.5 兜底退点时序安全：前端轮询上限（10分钟）必须 < 后端兜底退点窗口（15分钟），
+            // 确保「视频成功 → 前端 settle」一定发生在兜底扫描器认定超时之前，避免成功却被误退。
+            const MAX_WAIT_MS = 600 * 1000; // 最长等待600秒（10分钟）
             const pollStartTime = Date.now();
             const pollInterval = setInterval(async () => {
               // 组件已卸载，清理定时器并退出
@@ -3605,18 +3637,18 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 return;
               }
 
-              // 超时检查：超过900秒则终止。前端不退点，consume 流水未结算，由后端兜底扫描器自动退点
+              // 超时检查：超过600秒则终止。前端不退点、不 settle，consume 流水保持未结算，由后端兜底扫描器自动退点
               if (Date.now() - pollStartTime > MAX_WAIT_MS) {
                 clearInterval(pollInterval);
-                console.warn('[Seedance 2.0 真人模型] 等待超时（900秒）');
+                console.warn('[Seedance 2.0 真人模型] 等待超时（600秒）');
                 onUpdateContent({
                   ...node.content,
                   status: 'timeout',
-                  errorMessage: `生成超时（已等待15分钟）\n任务ID: ${taskId}`,
+                  errorMessage: `生成超时（已等待10分钟）\n任务ID: ${taskId}`,
                   taskId
                 });
                 setIsProcessing(false);
-                alert(`⏱️ 生成超时（15分钟）\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。\n任务ID: ${taskId}`);
+                alert(`⏱️ 生成超时（10分钟）\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。\n任务ID: ${taskId}`);
                 return;
               }
 
@@ -3649,25 +3681,21 @@ const NodeCard: React.FC<NodeCardProps> = ({
                   }
 
                   // 生成成功 → 标记 consume 流水已结算，避免被后端兜底扫描器误退（失败静默）
-                  if (onSettlePoints && consumeRecordIdRef.current) {
-                    onSettlePoints(consumeRecordIdRef.current).catch(() => {});
+                  // 兜底取 node.content.consumeRecordId，保证刷新等场景下 ref 失效时仍能 settle。
+                  {
+                    const settleRecordId = consumeRecordIdRef.current || node.content?.consumeRecordId;
+                    if (onSettlePoints && settleRecordId) {
+                      onSettlePoints(settleRecordId).catch(() => {});
+                    }
                   }
 
                   setIsProcessing(false);
                 } else if (task.status === 'FAILED') {
                   clearInterval(pollInterval);
-                  // 防重复退点
-                  if (refundedRef.current) {
-                    console.log('[RH 轮询] 已退点过，跳过');
-                    setIsProcessing(false);
-                    return;
-                  }
-                  refundedRef.current = true;
                   if (!refunded) {
                     refunded = true;
                     const rawErrMsg = task.errorMessage || task.message || task.error || '真人模型生成失败';
                     // 根据错误内容提供更详细的用户提示
-                    let userFriendlyMsg = rawErrMsg;
                     let suggestedActions = '';
 
                     if (rawErrMsg.includes('image') || rawErrMsg.includes('picture') || rawErrMsg.includes('图片') || rawErrMsg.includes('load')) {
@@ -3690,30 +3718,9 @@ const NodeCard: React.FC<NodeCardProps> = ({
 
                     const errMsg = `${rawErrMsg}${suggestedActions}`;
                     onUpdateContent({ ...node.content, status: 'failed', errorMessage: errMsg, taskId });
-                    // 调用后端验证退点
-                    try {
-                      const refundResp = await fetch('/api/runninghub/request-refund', {
-                        method: 'POST',
-                        headers: {
-                          'Content-Type': 'application/json',
-                          'Authorization': `Bearer ${localStorage.getItem('dazzling_star_token')}`,
-                        },
-                        body: JSON.stringify({
-                          taskId,
-                          pointsCost: pointsCostRef.current || node.content.pointsCost || pointsCost,
-                          failReason: rawErrMsg,
-                        }),
-                      });
-                      const refundData = await refundResp.json();
-                      if (refundData.success && refundData.refunded) {
-                        alert(`🎬 真人模型生成失败\n已退回 ${pointsCost} 点\n\n错误详情：\n${errMsg}`);
-                      } else {
-                        alert(`🎬 真人模型生成失败\n\n${refundData.message || '点数未退回，请联系管理员'}\n\n错误详情：\n${errMsg}`);
-                      }
-                    } catch (refundErr) {
-                      console.error('[真人模型] 退点请求失败:', refundErr);
-                      alert(`🎬 真人模型生成失败\n退点请求失败，请联系管理员\n任务ID: ${taskId}\n\n错误详情：\n${errMsg}`);
-                    }
+                    // v4.5：生成失败不前端退点、不 settle。consume 流水保持未结算，
+                    // 由后端 OrphanConsumeRefundChecker 在 15 分钟内兜底自动退点（命中 `生成%视频%`）。
+                    alert(`🎬 真人模型生成失败\n\n您本次扣除的点数将在 15 分钟内由系统自动退还，无需手动操作。请稍后查看点数余额。\n\n错误详情：\n${errMsg}`);
                   }
                   setIsProcessing(false);
                 }
@@ -5822,7 +5829,19 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 />
               </div>
 
-              <EditPromptButton onClick={handleOpenPromptEditor} />
+              {/* STORYBOARD节点专属提示词按钮（带图片选择器） */}
+              <button
+                onClick={() => {
+                  setStoryboardEditingPrompt(node.content.prompt || '');
+                  setShowStoryboardPromptEditor(true);
+                }}
+                className="w-full text-left bg-gray-900 border border-indigo-500/40 rounded-xl px-3 py-2.5 text-sm text-gray-400 hover:border-indigo-500 transition-all"
+              >
+                <div className="text-[10px] text-indigo-400 font-bold mb-1 uppercase tracking-wider">提示词（可选）</div>
+                <div className="text-[11px] text-gray-400 font-mono truncate">
+                  {node.content.prompt ? node.content.prompt.substring(0, 60) + (node.content.prompt.length > 60 ? '...' : '') : '点击编辑提示词，可插入图片引用[图1][图2]...'}
+                </div>
+              </button>
               <GenerateButton label="生成分镜" disabled={isProcessing} onClick={handleAction} nodeColor={nodeColor} />
             </div>
           )}
@@ -7354,6 +7373,192 @@ const NodeCard: React.FC<NodeCardProps> = ({
         </div>,
         document.body
       )}
+
+      {/* STORYBOARD节点专属提示词编辑弹窗 - 靛蓝色主题 */}
+      {showStoryboardPromptEditor && createPortal(
+        <div
+          className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-sm"
+          onClick={() => setShowStoryboardPromptEditor(false)}
+          onContextMenu={(e) => e.preventDefault()}
+          onKeyDown={(e) => {
+            const target = e.target as HTMLElement;
+            // 输入框内：放行全部文本编辑快捷键（复制/粘贴/剪切/全选/撤销/重做）
+            if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') return;
+            // 遮罩空白处：拦截 Ctrl 快捷键，防止误触画布
+            if (e.ctrlKey || e.metaKey) {
+              if (['z', 'y', 's', 'a', 'c', 'x', 'v'].includes(e.key.toLowerCase())) {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }
+          }}
+        >
+          <div
+            className="w-[700px] bg-[#1a1a1a] border border-indigo-500/40 rounded-2xl shadow-2xl p-6 flex flex-col max-h-[80vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-3">
+                <div className="w-2.5 h-2.5 bg-indigo-500 rounded-full" />
+                <h3 className="text-lg font-black text-white uppercase tracking-wider">编辑提示词</h3>
+                <span className="text-xs text-indigo-400 font-bold">分镜节点</span>
+              </div>
+              <button
+                onClick={() => setShowStoryboardPromptEditor(false)}
+                className="p-2 hover:bg-gray-800 rounded-lg text-gray-400 hover:text-white transition-all"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div ref={storyboardPromptEditorScrollRef} className="flex-1 overflow-y-auto mb-4">
+              {/* 引用素材选择面板 */}
+              {(() => {
+                const upstreamNodes = allNodes.filter(n => node.inputIds?.includes(n.id));
+                const pickerImages: Array<{ url: string; label: string }> = [];
+
+                upstreamNodes.forEach((n) => {
+                  const incomingConns = connections.filter(
+                    c => c.targetId === node.id && c.sourceId === n.id
+                  );
+                  if (n.content.uploadedUrls && Array.isArray(n.content.uploadedUrls)) {
+                    const urls = n.content.uploadedUrls;
+                    if (incomingConns.length > 0) {
+                      incomingConns.forEach(conn => {
+                        const imgIdx = Math.min(conn.imageIndex ?? 0, urls.length - 1);
+                        pickerImages.push({ url: urls[imgIdx], label: `图${pickerImages.length + 1}` });
+                      });
+                    } else if (urls.length > 0) {
+                      pickerImages.push({ url: urls[0], label: `图${pickerImages.length + 1}` });
+                    }
+                  } else if (n.content.outputImage) {
+                    pickerImages.push({ url: n.content.outputImage, label: `图${pickerImages.length + 1}` });
+                  } else if (getNodeOutputImage(n)) {
+                    pickerImages.push({ url: getNodeOutputImage(n)!, label: `图${pickerImages.length + 1}` });
+                  }
+                });
+
+                const refCount = (storyboardEditingPrompt.match(/\[图\d+\]/g) || []).length;
+                const remainingQuotes = 9 - refCount;
+
+                return (
+                  <div className="mb-3 bg-gray-800 border border-indigo-500/40 rounded-xl p-3">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-[11px] font-bold text-indigo-400">选择引用素材</span>
+                      <span className="text-[10px] text-gray-500">
+                        已引用 {refCount}/9 次，还可引用 {remainingQuotes} 次
+                      </span>
+                    </div>
+                    {pickerImages.length === 0 ? (
+                      <div className="text-[11px] text-gray-500 text-center py-3">
+                        暂无上游图片，请先连接上传下载节点
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {pickerImages.slice(0, 9).map((img, imgIdx) => (
+                          <div
+                            key={imgIdx}
+                            className={`relative cursor-pointer rounded-lg overflow-hidden border-2 border-gray-600 hover:border-indigo-500 transition-all group ${remainingQuotes <= 0 ? 'opacity-40 cursor-not-allowed' : ''}`}
+                            style={{ width: 64, height: 64 }}
+                            onClick={() => {
+                              if (remainingQuotes <= 0) return;
+                              const tag = `[${img.label}]`;
+                              const before = storyboardEditingPrompt.slice(0, storyboardCursorPosition);
+                              const after = storyboardEditingPrompt.slice(storyboardCursorPosition);
+                              const newPrompt = before + tag + after;
+                              const newCursorPos = storyboardCursorPosition + tag.length;
+                              const containerScrollTop = storyboardPromptEditorScrollRef.current?.scrollTop ?? 0;
+                              const textareaScrollTop = storyboardTextareaRef.current?.scrollTop ?? 0;
+                              setStoryboardEditingPrompt(newPrompt);
+                              setStoryboardCursorPosition(newCursorPos);
+                              requestAnimationFrame(() => {
+                                requestAnimationFrame(() => {
+                                  if (storyboardTextareaRef.current) {
+                                    storyboardTextareaRef.current.focus();
+                                    storyboardTextareaRef.current.selectionStart = newCursorPos;
+                                    storyboardTextareaRef.current.selectionEnd = newCursorPos;
+                                    storyboardTextareaRef.current.scrollTop = textareaScrollTop;
+                                  }
+                                  if (storyboardPromptEditorScrollRef.current) {
+                                    storyboardPromptEditorScrollRef.current.scrollTop = containerScrollTop;
+                                  }
+                                });
+                              });
+                            }}
+                          >
+                            <img src={img.url} alt={img.label} className="w-full h-full object-cover" />
+                            <div className="absolute bottom-0 left-0 right-0 bg-black/70 text-[9px] text-white font-bold text-center py-0.5">
+                              {img.label}
+                            </div>
+                            <div className="absolute inset-0 bg-indigo-500/20 opacity-0 group-hover:opacity-100 transition-opacity" />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="mt-2 text-[10px] text-gray-600">
+                      推荐用法：[图1]人物A站立，[图2]背景场景，构图全景，面向镜头
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* 提示词输入框 */}
+              <div className="relative">
+                <textarea
+                  ref={storyboardTextareaRef}
+                  className="w-full h-[260px] bg-gray-900 border border-indigo-500/30 rounded-lg px-4 py-3 text-sm text-white leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none font-mono"
+                  placeholder="描述分镜画面内容，点击上方素材图片可插入引用标签（最多9次）&#10;示例：[图1]主角正脸特写，眼神坚定，[图2]背景雨中街道，赛博朋克风格"
+                  value={storyboardEditingPrompt}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const pos = e.target.selectionStart ?? 0;
+                    setStoryboardEditingPrompt(val);
+                    setStoryboardCursorPosition(pos);
+                  }}
+                  onKeyUp={(e) => {
+                    const el = e.currentTarget;
+                    setStoryboardCursorPosition(el.selectionStart ?? 0);
+                  }}
+                  onClick={(e) => {
+                    const el = e.currentTarget;
+                    setStoryboardCursorPosition(el.selectionStart ?? 0);
+                    e.stopPropagation();
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  autoFocus
+                />
+              </div>
+              <div className="mt-2 flex items-center justify-between text-xs text-gray-500">
+                <span>字符数: {storyboardEditingPrompt.length}</span>
+                <span>已引用 {(storyboardEditingPrompt.match(/\[图\d+\]/g) || []).length}/9 张素材</span>
+              </div>
+            </div>
+
+            {/* 操作按钮 */}
+            <div className="flex gap-3">
+              <button
+                onClick={() => {
+                  onUpdateContent({ prompt: storyboardEditingPrompt });
+                  setShowStoryboardPromptEditor(false);
+                }}
+                className="flex-1 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-bold py-3 rounded-xl uppercase tracking-wider transition-all"
+              >
+                保存
+              </button>
+              <button
+                onClick={() => setShowStoryboardPromptEditor(false)}
+                className="flex-1 bg-gray-800 hover:bg-gray-700 text-gray-400 text-sm font-bold py-3 rounded-xl uppercase tracking-wider transition-all"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      
 
       {/* Seedance 2.0 真人模型提示词编辑弹窗 */}
       {showZiyouPromptEditor && createPortal(

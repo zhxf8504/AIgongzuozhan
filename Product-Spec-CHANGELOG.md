@@ -4,6 +4,68 @@
 
 ---
 
+## [v3.14.0 - 真人模型(ZIYOU_VIDEO)纳入消费流水兜底退点] - 2026-06-25
+
+### 背景
+
+真人模型（ZIYOU_VIDEO，万相2.7 参考生视频，RunningHub 引擎）生成失败/超时时，用户被扣的点数无法自动退还，形成资损投诉。根因经源码核实确认：
+
+1. **描述串不命中兜底模式**：该节点扣点 `description` 为 `真人模型生成视频（…）`，而后端兜底扫描器 `OrphanConsumeRefundChecker` 的匹配模式 `生成%视频%` 是 SQL `LIKE`，**锚定字符串开头**（无前导 `%`）。`真人模型生成视频…` 以「真人模型」开头，**不匹配**。
+2. **失败退点接口失效**：失败分支调用 `/api/runninghub/request-refund`，但 ZIYOU_VIDEO 走「前端直扣点、不建任务表」路径，该接口对其返回 404，退点无效。
+3. **双重孤儿**：既不属于「任务表退点模型」（无 render_tasks 行），又不命中「消费流水兜底模型」的描述模式，导致失败后永不退点。
+
+### 决策
+
+| # | 决策点 | 选择 | 理由 |
+|---|--------|------|------|
+| 1 | 退点模型 | **复用 CHARACTER 同款「消费流水兜底」** | 与现有图片生成节点一致：成功 `settle`、失败/超时不 `settle`，后端 15 分钟兜底自动退 |
+| 2 | 描述串改造 | **改为 `生成真人模型视频（…）`** | 以「生成」开头即命中线上既有 `生成%视频%` 模式，**无需改后端模式数组** |
+| 3 | 前端轮询上限 | **统一收敛到 10 分钟（600s）** | 必须 < 后端兜底窗口 15 分钟，确保「成功必先 settle」，杜绝成功视频被误退（白嫖） |
+| 4 | 失败退点方式 | **移除前端 `/api/runninghub/request-refund` 调用** | 该接口对本路径无效；失败静默留给后端兜底统一收口 |
+| 5 | consumeRecordId | **持久化到 `node.content.consumeRecordId`** | 页面刷新后内存 ref 重置，resume 轮询成功时需据此 settle，否则会被兜底误退 |
+
+### 修改
+
+1. **扣点描述串改名**（`生成真人模型视频（分辨率，时长，参考图/视频/音频数）`）以命中 `生成%视频%`。
+2. **三条轮询路径全部对齐**消费流水兜底模型：
+   - 主提交路径（handleAction）
+   - resume 轮询 #1（taskId + isProcessing 触发）
+   - resume 轮询 #2（页面刷新后恢复，SD2 + RunningHub 共用）
+3. **成功分支**：三路径均调用 `onSettlePoints(consumeRecordIdRef.current || node.content.consumeRecordId)` 标记结算。
+4. **失败/超时分支**：三路径均移除 `/api/runninghub/request-refund`，仅弹窗提示「点数将在 15 分钟内自动退还」，不 settle，留后端兜底。
+5. **超时窗口**：三路径 `MAX_WAIT_MS` 由 900s 统一改为 600s（10 分钟），超时文案同步 15→10 分钟。
+6. **持久化** `consumeRecordId` 至 `node.content`，供刷新后 resume 路径结算使用。
+7. **后端注释更新**（`OrphanConsumeRefundChecker.ts`）：说明真人模型已纳入兜底，模式数组**无需改动**（`生成%视频%` 已存在）。
+
+### 时序安全保证
+
+前端轮询上限 **10 分钟 < 后端兜底窗口 15 分钟**，保证生成成功一定先于兜底扫描完成 `settle`，绝不会把「成功但未结算」的扣点误退。退点幂等由 `PointsRefundService` + 唯一索引 `uq_points_refund_source_consume` 保证。
+
+### 不改动项
+
+- SD2（地表最强 / SEEDANCE_MULTIMODAL）退点路径：仍走任务表 `/api/sd2/request-refund`，与本次无关。
+- 细节重绘（DETAIL_REFINE）/ 多角度（MULTI_ANGLE）退点路径：仍走 render_tasks + `/api/runninghub/request-refund`，正确保留。
+- 后端 `OrphanConsumeRefundChecker` 模式数组、超时窗口（15 分钟）、退点幂等机制：均不变。
+- 数据库 schema：无变更。
+
+### 影响范围
+
+| 模块 | 改动 |
+|------|------|
+| `components/NodeCard.tsx` | 描述串改名 + 三路径成功 settle / 失败留兜底 + 超时 900→600s + 持久化 consumeRecordId |
+| `backend/src/services/unifiedRefund/OrphanConsumeRefundChecker.ts` | 仅注释更新（逻辑零变化，无需重新部署后端） |
+| 数据库 | 无变更 |
+| 后端逻辑 | 无变更（线上既有兜底模式已含 `生成%视频%`） |
+| 点数消耗 | 无变更（仍按分辨率 × 时长动态计价） |
+
+### 线上核实
+
+- pm2 启动日志确认线上兜底模式含 `生成%视频%`，超时 15 分钟，未被 `.env` / ecosystem 自定义覆盖。
+- precheck 确认退点基础设施（settled_at 字段、幂等唯一索引、兜底扫描器 dist）齐全且运行中。
+- **部署范围**：仅需前端 build + 上传覆盖站点根目录；后端无需重新部署。
+
+---
+
 ## [v3.13.0 - Seedance 分镜编写提示词标准化与代码冗余清理] - 2026-05-19
 
 ### 背景

@@ -43,14 +43,16 @@ export class OrphanConsumeRefundChecker {
     //   分镜展开           分镜展开%
     //   超分（清晰度提升）  清晰度提升%
     //   视频（同步生成）    生成%视频%（如「生成3个视频」「生成视频」，前端同步生成并 settle）
+    //   真人模型视频        生成真人模型视频%（前端异步轮询，成功 settle / 失败·超时不 settle → 兜底退点）
     //
     // ⚠️ 故意不纳入以下路径（Category 2：走任务表/厂商退点接口，且页面刷新后用 resume 轮询恢复，
     //    成功时无法在前端 settle —— 若纳入兜底会把"成功但未结算"的扣点误退）：
     //   - 细节重绘 / 多角度调整（render_tasks，UnifiedRefundService 负责退点）
     //   - SD2 生成视频（…）       （/api/sd2/request-refund 负责退点）
-    //   - 真人模型生成视频（…）    （/api/runninghub/request-refund 负责退点）
     //   - {model}生成视频（…）Seedance（任务表轮询恢复，成功无 settle）
-    //   注：以 `生成` 开头的同步视频描述不会匹配上述带前缀（SD2 /真人模型/{model}）的描述。
+    //   注：真人模型已改为「生成真人模型视频(…)」前缀并纳入兜底（前端轮询上限10分钟 < 兜底窗口15分钟，
+    //       确保成功必先 settle，不会误退）。以 `生成` 开头的同步/真人模型视频描述不会匹配带前缀
+    //       （SD2 /{model}）的任务表退点描述。
     //
     // 退点幂等由 PointsRefundService + 唯一索引 uq_points_refund_source_consume 保证。
     const raw =

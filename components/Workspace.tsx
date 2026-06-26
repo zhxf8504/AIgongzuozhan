@@ -1644,61 +1644,8 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints, us
             console.warn('⚠️ 源节点没有图片，无法传递到细节重绘节点');
           }
         } else if (targetNode && targetNode.type === NodeType.STORYBOARD) {
-          // 🎬 分镜节点连接：自动传递上游图片到image
-          const sourceNode = currentNodes.find(n => n.id === sourceId);
-          console.log('🎬 分镜节点连接 - 源节点:', sourceNode?.type, '源ID:', sourceId);
-          console.log('🔍 源节点内容:', {
-            hasUploadedUrls: !!sourceNode?.content?.uploadedUrls,
-            uploadedUrlsLength: sourceNode?.content?.uploadedUrls?.length,
-            hasImage: !!sourceNode?.content?.image,
-            imageValue: sourceNode?.content?.image?.substring(0, 50)
-          });
-
-          // 🔧 获取源节点的图片（支持多种数据源）
-          let imageUrl: string | null = null;
-
-          if (sourceNode?.content?.uploadedUrls && Array.isArray(sourceNode.content.uploadedUrls) && sourceNode.content.uploadedUrls.length > 0) {
-            // 上传下载节点：取第一张图片
-            imageUrl = sourceNode.content.uploadedUrls[0];
-            console.log('📤 来自上传下载节点，使用第一张图片:', imageUrl?.substring(0, 50));
-          } else if (sourceNode?.content?.upscaledImages && Array.isArray(sourceNode.content.upscaledImages) && sourceNode.content.upscaledImages.length > 0) {
-            // 超分节点：取第一张图片
-            imageUrl = sourceNode.content.upscaledImages[0];
-            console.log('🔍 来自超分节点，使用第一张图片');
-          } else if (sourceNode?.content?.croppedImages && Array.isArray(sourceNode.content.croppedImages) && sourceNode.content.croppedImages.length > 0) {
-            // 图片编辑节点：取第一张图片
-            imageUrl = sourceNode.content.croppedImages[0];
-            console.log('✂️ 来自图片编辑节点，使用第一张图片');
-          } else if (sourceNode?.content?.outputImage) {
-            // 细节重绘节点：使用输出图片
-            imageUrl = sourceNode.content.outputImage;
-            console.log('🖌️ 来自细节重绘节点，使用输出图片');
-          } else if (sourceNode && getNodeOutputImage(sourceNode)) {
-            // 单图节点，角色/场景/物品支持回退参考图
-            imageUrl = getNodeOutputImage(sourceNode)!;
-            console.log('🖼️ 来自单图节点:', imageUrl?.substring(0, 50));
-          }
-
-          if (imageUrl) {
-            // 更新分镜节点的image
-            console.log('✅ 准备设置分镜节点的image:', imageUrl?.substring(0, 50));
-            return currentNodes.map(n => {
-              if (n.id === targetId) {
-                console.log('✅ 正在设置分镜节点的image');
-                return {
-                  ...n,
-                  content: {
-                    ...n.content,
-                    image: imageUrl
-                  }
-                };
-              }
-              return n;
-            });
-          } else {
-            console.warn('⚠️ 源节点没有图片，无法传递到分镜节点');
-            console.warn('⚠️ 源节点完整内容:', sourceNode?.content);
-          }
+          // 🎬 分镜节点：不在连线时静态写入图片，避免多图场景下被覆盖；生成时从 connections + imageIndex 动态读取
+          console.log('🎬 [连接] UPLOAD→STORYBOARD 连接已建立，图片将在生成时动态读取');
         }
 
         return currentNodes; // 返回当前节点状态，不再修改
@@ -1833,13 +1780,8 @@ const Workspace: React.FC<WorkspaceProps> = ({ initialPoints, onUpdatePoints, us
               });
               console.log(`✅ 向细节重绘节点传递图片 #${imageIndex + 1} 到 inputImage`);
             } else if (targetNode.type === NodeType.STORYBOARD) {
-              // 🎬 分镜节点：传递到 image 字段（单数）
-              console.log(`🎬 [多输出选择] 向分镜节点传递图片 #${imageIndex + 1}`);
-              console.log(`🔍 [多输出选择] 图片URL:`, selectedImage?.substring(0, 50));
-              updateNodeContent(targetId, {
-                image: selectedImage
-              });
-              console.log(`✅ [多输出选择] 向分镜节点传递图片 #${imageIndex + 1} 到 image`);
+              // 🎬 分镜节点：不写入静态值，生成时从 connections + imageIndex 动态读取
+              console.log(`🎬 [多选连接] UPLOAD→STORYBOARD 图片将在生成时动态读取`);
             } else {
               // 其他节点：传递单张图片（数组形式，但只有一个元素）
               updateNodeContent(targetId, {
