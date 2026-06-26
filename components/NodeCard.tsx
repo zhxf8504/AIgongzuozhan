@@ -5813,22 +5813,6 @@ const NodeCard: React.FC<NodeCardProps> = ({
                 </select>
               </div>
 
-              <div className={FORM_STYLES.fieldWrapper}>
-                <label className={FORM_STYLES.label}>补充说明</label>
-                <textarea
-                  className={`${FORM_STYLES.textarea} h-20`}
-                  placeholder="描述分镜要求。为避免人物崩坏，请详细描述角色特征，如：保持角色XXX的圆脸/方脸、大眼睛/小眼睛、黑色短发/长发、蓝色西装/粉色长裙严格一致，禁止五官变形。"
-                  value={node.content.userNote || ''}
-                  onChange={(e) => {
-                    onUpdateContent({ userNote: e.target.value });
-                    handleParamsInteraction();
-                  }}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => e.stopPropagation()}
-                  onWheel={(e) => e.stopPropagation()}
-                />
-              </div>
-
               {/* STORYBOARD节点专属提示词按钮（带图片选择器） */}
               <button
                 onClick={() => {
