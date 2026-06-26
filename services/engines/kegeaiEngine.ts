@@ -20,30 +20,56 @@ export class KegeAIEngine implements AIEngineInterface {
         return await this.generateImageWithGeminiAPI(params, model);
       }
 
-      // 其他模型使用OpenAI兼容格式
-      const config = resolveProviderRuntimeConfig('kegeai');
+      // 其他模型(gpt-image-2等)走后端代理，由后端令牌池转发
+      // 🔒 不再前端直连第三方，避免空 key/缓存失效导致 401
+      safeLog('🔒 [KegeAI] 使用后端代理模式（令牌池）');
 
-      const response = await fetchPost(
-        `${config.baseURL}/v1/images/generations`,
-        config,
-        'kegeai',
-        {
+      const token = localStorage.getItem('dazzling_star_token');
+      const response = await fetch('/api/proxy/kegeai/image', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({
           model: model,
           prompt: params.prompt,
-          n: params.numberOfImages || 1,
-          size: this.mapAspectRatioToSize(params.aspectRatio || '1:1'),
-          response_format: 'b64_json',
+          aspectRatio: params.aspectRatio || '1:1',
+          numberOfImages: params.numberOfImages || 1,
           // 如果有参考图，添加到请求中
           ...(params.referenceImages && params.referenceImages.length > 0 && {
-            reference_images: params.referenceImages
+            referenceImages: params.referenceImages
           })
+        })
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        safeError('[KegeAI] 后端代理错误:', errorText);
+        try {
+          const errData = JSON.parse(errorText);
+          if (errData.upstream_overload || (errData.error && String(errData.error).includes('上游负载'))) {
+            throw new Error('上游负载饱和，请2分钟后重试');
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof Error && parseErr.message.includes('上游负载')) throw parseErr;
         }
-      );
+        return null;
+      }
 
       const data = await response.json();
 
+      // 后端 gpt-image-2 分支返回 { success, image }
+      if (data.image) {
+        return data.image;
+      }
+
+      // 兼容通用分支返回的原始 OpenAI 格式 { data[0].b64_json }
       if (data.data && data.data[0] && data.data[0].b64_json) {
         return `data:image/png;base64,${data.data[0].b64_json}`;
+      }
+      if (data.data && data.data[0] && data.data[0].url) {
+        return data.data[0].url;
       }
 
       return null;
@@ -113,10 +139,13 @@ export class KegeAIEngine implements AIEngineInterface {
 
       safeLog(`[KegeAI] 生成图片 (${model}): ${params.prompt.substring(0, 50)}...`);
 
-      // 使用 URL query 参数 key（根据 kege图片.md 官方文档）
-      const url = `${config.baseURL}/v1beta/models/${model}:generateContent?key=${config.apiKey}`;
+      // 🔒 走后端代理（令牌池），不再前端直连
+      const url = '/api/proxy/kegeai/image';
 
       const requestBody = {
+        model: model,
+        prompt: params.prompt,
+        aspectRatio: params.aspectRatio || '1:1',
         contents: [
           {
             parts: parts
@@ -139,11 +168,12 @@ export class KegeAIEngine implements AIEngineInterface {
         console.log('[KegeAI] 包含参考图数量:', parts.length - 1);
       }
 
+      const geminiToken = localStorage.getItem('dazzling_star_token');
       const response = await fetch(url, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
-          // 不使用 Authorization header，API key 在 URL 参数中
+          'Content-Type': 'application/json',
+          ...(geminiToken ? { 'Authorization': `Bearer ${geminiToken}` } : {})
         },
         body: JSON.stringify(requestBody)
       });
