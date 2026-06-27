@@ -1,8 +1,8 @@
 
 import React, { useState } from 'react';
 import { User } from '../types';
-import { PlaySquare, Mail, Phone, Lock, ArrowRight, AlertCircle } from 'lucide-react';
-import { login, register } from '../services/authService';
+import { PlaySquare, Mail, Phone, Lock, ArrowRight, AlertCircle, ShieldCheck, Ticket } from 'lucide-react';
+import { login, register, sendVerifyCode } from '../services/authService';
 
 interface AuthProps {
   onLogin: (user: User) => void;
@@ -13,11 +13,15 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [verifyCode, setVerifyCode] = useState('');
+  const [invitationCode, setInvitationCode] = useState('');
   const [loading, setLoading] = useState(false);
+  const [sendingCode, setSendingCode] = useState(false);
+  const [codeCountdown, setCodeCountdown] = useState(0);
   const [error, setError] = useState('');
   const [retryCountdown, setRetryCountdown] = useState(0);
 
-  // 倒计时效果
+  // 注册失败重试倒计时
   React.useEffect(() => {
     if (retryCountdown > 0) {
       const timer = setTimeout(() => {
@@ -26,6 +30,39 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
       return () => clearTimeout(timer);
     }
   }, [retryCountdown]);
+
+  // 获取验证码 60 秒倒计时
+  React.useEffect(() => {
+    if (codeCountdown > 0) {
+      const timer = setTimeout(() => {
+        setCodeCountdown(codeCountdown - 1);
+      }, 1000);
+      return () => clearTimeout(timer);
+    }
+  }, [codeCountdown]);
+
+  // 发送短信验证码
+  const handleSendCode = async () => {
+    setError('');
+    if (!/^1\d{10}$/.test(phone)) {
+      setError('请输入正确的 11 位手机号');
+      return;
+    }
+    setSendingCode(true);
+    try {
+      await sendVerifyCode(phone);
+      setCodeCountdown(60);
+    } catch (err: any) {
+      const msg = err.message || '验证码发送失败，请重试';
+      if (msg.includes('请求频率过高')) {
+        setError('🚫 请求过于频繁，请稍后再试');
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setSendingCode(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,7 +86,13 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
         onLogin(user);
       } else {
         // 注册
-        const response = await register({ email, phone, password });
+        const response = await register({
+          email,
+          phone,
+          password,
+          verifyCode,
+          invitationCode: invitationCode.trim() || undefined,
+        });
 
         // 转换为前端的 User 类型
         const user: User = {
@@ -137,6 +180,44 @@ const Auth: React.FC<AuthProps> = ({ onLogin }) => {
               onChange={(e) => setPassword(e.target.value)}
             />
           </div>
+
+          {mode === 'register' && (
+            <>
+              <div className="relative flex gap-2">
+                <div className="relative flex-1">
+                  <ShieldCheck className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500 w-5 h-5" />
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="短信验证码"
+                    required
+                    className="w-full bg-gray-900 border border-gray-800 rounded-xl py-3 pl-12 pr-4 text-white focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all"
+                    value={verifyCode}
+                    onChange={(e) => setVerifyCode(e.target.value)}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSendCode}
+                  disabled={sendingCode || codeCountdown > 0}
+                  className="shrink-0 px-4 bg-gray-800 hover:bg-gray-700 disabled:bg-gray-800 disabled:text-gray-600 disabled:cursor-not-allowed text-blue-400 text-sm font-medium rounded-xl border border-gray-700 transition-all whitespace-nowrap"
+                >
+                  {sendingCode ? '发送中...' : codeCountdown > 0 ? `${codeCountdown}s` : '获取验证码'}
+                </button>
+              </div>
+
+              <div className="relative">
+                <Ticket className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500 w-5 h-5" />
+                <input
+                  type="text"
+                  placeholder="邀请码（选填）"
+                  className="w-full bg-gray-900 border border-gray-800 rounded-xl py-3 pl-12 pr-4 text-white focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all"
+                  value={invitationCode}
+                  onChange={(e) => setInvitationCode(e.target.value)}
+                />
+              </div>
+            </>
+          )}
 
           <button
             type="submit"

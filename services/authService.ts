@@ -7,6 +7,8 @@ export interface RegisterData {
   email: string;
   phone: string;
   password: string;
+  verifyCode: string;
+  invitationCode?: string;
 }
 
 export interface LoginData {
@@ -70,6 +72,21 @@ export async function register(data: RegisterData): Promise<AuthResponse> {
   setStoredUser(response.user);
 
   return response;
+}
+
+/**
+ * 发送注册短信验证码
+ */
+export async function sendVerifyCode(phone: string): Promise<{ message: string }> {
+  // 开发模式：跳过后端，直接返回成功
+  if (DEV_MODE_SKIP_BACKEND) {
+    return { message: '验证码已发送（开发模式）' };
+  }
+
+  return await request<{ message: string }>('/api/auth/send-verify-code', {
+    method: 'POST',
+    body: JSON.stringify({ phone }),
+  });
 }
 
 /**
